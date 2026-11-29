@@ -2,6 +2,14 @@ plugins {
     id "com.android.application"
 }
 
+// Release signing lives in keystore.properties (gitignored, never committed);
+// without it assembleRelease still builds, unsigned.
+def keystorePropsFile = rootProject.file("keystore.properties")
+def keystoreProps = new Properties()
+if (keystorePropsFile.exists()) {
+    keystorePropsFile.withInputStream { keystoreProps.load(it) }
+}
+
 android {
     namespace "com.pandex.app"
     compileSdk 35
@@ -25,6 +33,25 @@ android {
     packaging {
         jniLibs {
             useLegacyPackaging false
+        }
+    }
+
+    signingConfigs {
+        if (keystorePropsFile.exists()) {
+            release {
+                storeFile file(keystoreProps["storeFile"])
+                storePassword keystoreProps["storePassword"]
+                keyAlias keystoreProps["keyAlias"]
+                keyPassword keystoreProps["keyPassword"]
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            if (keystorePropsFile.exists()) {
+                signingConfig signingConfigs.release
+            }
         }
     }
 }
