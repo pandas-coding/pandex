@@ -8,7 +8,7 @@
 ## 模块
 
 - `:nsh` — NSH Android runtime 的 Java 侧，编译自 crate 源码（见下）。
-- `:app` — 宿主 Activity + Rust 应用产物（`jniLibs/`、`assets/nsh/`）。
+- `:app` — Kotlin 宿主 Activity + Rust 应用产物（`jniLibs/`、`assets/nsh/`）。
 - `:autofill` — 仅由 `:app` 的 debug 变体引入；Kotlin 测试服务在 `:autofill` 独立进程运行。
   只为 `Pandex M0 Test Login` 返回虚构凭据，不提供保存、不连接密码库。
 
