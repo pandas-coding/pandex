@@ -303,10 +303,16 @@ core 增加「平台包裹的 VEK」接口（core 不直接调平台 SDK，密�
   条目恢复 ✓。`vault.pandex` 338B/0600/`PANDEX` magic、无 GitHub/octocat/
   明文密码泄漏 ✓。荣耀系统级生物识别弹窗 uiautomator 不可见（系统窗口），
   以 logcat + 用户配合验证。
-- Windows 构建链（GitHub Actions）：待提交推送后记录。
+- Windows 构建链（GitHub Actions）：run
+  [46459381033](https://github.com/pandas-coding/pandex/actions/runs/46459381033)
+  （提交 `0da6527`）：`check` ✓ 6m08s（fmt/clippy/test）；`windows-package`
+  ✓ 17m35s，exe 冒烟通过，artifact `pandex-windows` 33,400,195 bytes
+  （ID 15398847058）。根包新增 zeroize 依赖使 Cargo.lock 变化、缓存 key 变化、
+  crate 重编译，故耗时高于缓存命中基线。
 
 **结论**：P8 Android 验收通过（core 状态机/清零、nsh 宿主通道模拟、真机
-启用/解锁/撤销/重启策略全闭环、构建链回归）。P8 剩余 = Windows Hello（手测项）。
+启用/解锁/撤销/重启策略全闭环、构建链回归 Android 本地 + 真机 + Windows CI）。
+P8 剩余 = Windows Hello（手测项）。
 
 ## P9 UniFFI C-ABI 门面
 
