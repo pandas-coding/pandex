@@ -101,6 +101,8 @@ pub enum Error {
     Locked,
     /// No entry matches the given id.
     NotFound,
+    /// The platform-key argument is not a 32-byte VEK.
+    InvalidPlatformKey,
 }
 
 /// The render-ready state of the core. `has_vault` drives the first-run
@@ -111,6 +113,11 @@ pub struct Snapshot {
     pub is_locked: bool,
     pub summary: Option<String>,
     pub item_count: usize,
+    /// The host reports a usable platform-key unlock path (device biometrics
+    /// enrolled, a wrapped VEK stored, no reboot since the last master-password
+    /// unlock). The core never probes hardware itself; the host injects this
+    /// via [`Core::set_platform_unlock_available`].
+    pub platform_unlock_available: bool,
 }
 
 struct Unlocked {
@@ -131,6 +138,9 @@ pub struct Core {
     /// Caller-injected unix seconds of the background event, while the app
     /// is in the background.
     backgrounded_at: Option<u64>,
+    /// Host-reported platform-key unlock availability (P8); see
+    /// [`Snapshot::platform_unlock_available`].
+    platform_unlock_available: bool,
 }
 
 impl Core {
@@ -145,12 +155,20 @@ impl Core {
             policy: LockPolicy::default(),
             last_activity: None,
             backgrounded_at: None,
+            platform_unlock_available: false,
         })
     }
 
     /// Replace the auto-lock policy; the next [`Core::tick`] enforces it.
     pub fn set_lock_policy(&mut self, policy: LockPolicy) {
         self.policy = policy;
+    }
+
+    /// The host's report of whether its platform-key unlock path is usable
+    /// (P8). Surfaced in [`Snapshot::platform_unlock_available`]; the core
+    /// makes no hardware probe of its own.
+    pub fn set_platform_unlock_available(&mut self, available: bool) {
+        self.platform_unlock_available = available;
     }
 
     /// Record user activity at caller-injected unix seconds, resetting the
@@ -274,6 +292,41 @@ impl Core {
         Ok(())
     }
 
+    /// Export the VEK so the host can wrap a copy under a platform hardware
+    /// key (Android Keystore, P8). Same-process host only: the VEK must never
+    /// cross a process boundary. Requires the core to be unlocked; the caller
+    /// zeroizes the returned bytes once the platform wrap is made.
+    pub fn export_vek(&self) -> Result<Vec<u8>, Error> {
+        let unlocked = self.unlocked.as_ref().ok_or(Error::Locked)?;
+        Ok(unlocked.vek.to_vec())
+    }
+
+    /// Unlock with a VEK the host unwrapped from its platform-key wrap after
+    /// a successful biometric (P8). The content AEAD tag still gates the
+    /// unlock: a wrong or tampered VEK yields [`Error::InvalidPassword`], a
+    /// malformed argument [`Error::InvalidPlatformKey`]. The master password
+    /// remains the recovery path; this is only a convenience unlock.
+    pub fn unlock_with_platform_key(&mut self, vek: &[u8]) -> Result<(), Error> {
+        let bytes = self.raw.as_ref().ok_or(Error::NoVault)?;
+        if vek.len() != VEK_LEN {
+            return Err(Error::InvalidPlatformKey);
+        }
+        let image = VaultImage::parse(bytes)?;
+
+        let mut key = Zeroizing::new([0u8; VEK_LEN]);
+        key.copy_from_slice(vek);
+        let plaintext = crypto::decrypt_content(
+            &key,
+            &image.content_nonce,
+            &image.content_ciphertext,
+            &image.content_aad(),
+        )?;
+        let entries: Vec<Entry> = serde_json::from_slice(&plaintext).map_err(|_| Error::Corrupt)?;
+
+        self.enter_unlocked(Unlocked { vek: key, entries });
+        Ok(())
+    }
+
     /// Lock the core, zeroizing the VEK and every decrypted entry.
     pub fn lock(&mut self) {
         if let Some(mut unlocked) = self.unlocked.take() {
@@ -303,12 +356,14 @@ impl Core {
                 is_locked: true,
                 summary: None,
                 item_count: 0,
+                platform_unlock_available: self.platform_unlock_available,
             },
             Some(unlocked) => Snapshot {
                 has_vault: true,
                 is_locked: false,
                 summary: Some("Vault".to_owned()),
                 item_count: unlocked.entries.len(),
+                platform_unlock_available: self.platform_unlock_available,
             },
         }
     }
@@ -501,6 +556,7 @@ mod tests {
                 is_locked: true,
                 summary: None,
                 item_count: 0,
+                platform_unlock_available: false,
             }
         );
         assert!(core.entries().is_empty());
@@ -1042,5 +1098,144 @@ mod tests {
         core.unlock(TEST_PASSWORD).unwrap();
         assert_eq!(core.snapshot().item_count, 1);
         assert!(!core.tick(2_000));
+    }
+
+    // P8 platform-key unlock: the host wraps a VEK copy under a hardware key
+    // and injects the unwrapped VEK back; the content tag still gates it.
+
+    #[test]
+    fn platform_key_unlock_roundtrip() {
+        let mut core = unlocked_core();
+        let id = core
+            .add_entry(draft("GitHub", "octocat", "s3cret"))
+            .unwrap();
+        let vek = core.export_vek().unwrap();
+        assert_eq!(vek.len(), 32);
+        core.lock();
+
+        core.unlock_with_platform_key(&vek).unwrap();
+        assert!(!core.snapshot().is_locked);
+        assert_eq!(core.snapshot().item_count, 1);
+        assert_eq!(core.entry(&id).unwrap().password, "s3cret");
+    }
+
+    #[test]
+    fn export_vek_requires_unlock() {
+        let mut core = unlocked_core();
+        core.lock();
+        assert_eq!(core.export_vek(), Err(Error::Locked));
+    }
+
+    #[test]
+    fn wrong_platform_key_keeps_core_locked() {
+        let mut core = unlocked_core();
+        core.add_entry(draft("GitHub", "octocat", "s3cret"))
+            .unwrap();
+        core.lock();
+
+        assert_eq!(
+            core.unlock_with_platform_key(&[0x42u8; 32]),
+            Err(Error::InvalidPassword)
+        );
+        assert!(core.snapshot().is_locked);
+        assert!(core.entries().is_empty());
+        assert!(core.vek_bytes().is_none());
+    }
+
+    #[test]
+    fn malformed_platform_key_is_rejected() {
+        let mut core = unlocked_core();
+        core.lock();
+        assert_eq!(
+            core.unlock_with_platform_key(&[0u8; 31]),
+            Err(Error::InvalidPlatformKey)
+        );
+        assert_eq!(
+            core.unlock_with_platform_key(&[0u8; 33]),
+            Err(Error::InvalidPlatformKey)
+        );
+        assert!(core.snapshot().is_locked);
+
+        let mut empty = memory_core();
+        assert_eq!(
+            empty.unlock_with_platform_key(&[0u8; 32]),
+            Err(Error::NoVault)
+        );
+    }
+
+    #[test]
+    fn platform_unlock_seeds_activity_and_auto_locks() {
+        let mut core = unlocked_core();
+        core.add_entry(draft("GitHub", "octocat", "s3cret"))
+            .unwrap();
+        let vek = core.export_vek().unwrap();
+        core.lock();
+        core.unlock_with_platform_key(&vek).unwrap();
+
+        // Same fresh timeline as a password unlock: a far-future first tick
+        // seeds it instead of locking at once.
+        assert!(!core.tick(10_000));
+        assert!(core.tick(10_300));
+        assert!(core.snapshot().is_locked);
+        assert!(core.vek_bytes().is_none());
+        assert!(core.entries().is_empty());
+    }
+
+    #[test]
+    fn platform_unlock_works_across_reopen() {
+        let dir = temp_dir("platform-reopen");
+        let path = dir.join("vault.pandex");
+        let mut core = Core::new(Box::new(FileStore::new(path.clone()))).unwrap();
+        core.create_vault(TEST_PASSWORD).unwrap();
+        let id = core
+            .add_entry(draft("GitHub", "octocat", "s3cret"))
+            .unwrap();
+        let vek = core.export_vek().unwrap();
+        drop(core);
+
+        let mut reopened = Core::new(Box::new(FileStore::new(path.clone()))).unwrap();
+        assert!(reopened.snapshot().is_locked);
+        reopened.unlock_with_platform_key(&vek).unwrap();
+        assert_eq!(reopened.entry(&id).unwrap().password, "s3cret");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tampered_content_fails_platform_unlock() {
+        let dir = temp_dir("platform-tamper");
+        let path = dir.join("vault.pandex");
+        let mut core = Core::new(Box::new(FileStore::new(path.clone()))).unwrap();
+        core.create_vault(TEST_PASSWORD).unwrap();
+        core.add_entry(draft("GitHub", "octocat", "s3cret"))
+            .unwrap();
+        let vek = core.export_vek().unwrap();
+        drop(core);
+
+        let mut bytes = std::fs::read(&path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0x01;
+        std::fs::write(&path, &bytes).unwrap();
+
+        let mut reopened = Core::new(Box::new(FileStore::new(path.clone()))).unwrap();
+        assert_eq!(
+            reopened.unlock_with_platform_key(&vek),
+            Err(Error::InvalidPassword)
+        );
+        assert!(reopened.snapshot().is_locked);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn snapshot_carries_host_reported_platform_availability() {
+        let mut core = memory_core();
+        assert!(!core.snapshot().platform_unlock_available);
+        core.set_platform_unlock_available(true);
+        assert!(core.snapshot().platform_unlock_available);
+        core.create_vault(TEST_PASSWORD).unwrap();
+        assert!(core.snapshot().platform_unlock_available);
+        core.set_platform_unlock_available(false);
+        assert!(!core.snapshot().platform_unlock_available);
     }
 }

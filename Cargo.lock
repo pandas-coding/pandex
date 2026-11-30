@@ -2400,6 +2400,7 @@ dependencies = [
  "nsh-platform-windows",
  "pandex-core",
  "serde_json",
+ "zeroize",
 ]
 
 [[package]]

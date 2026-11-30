@@ -45,7 +45,10 @@ class AutofillApkTest(unittest.TestCase):
         self.check_variant("debug", "app-debug.apk", True)
 
     def test_release_excludes_spike_components(self):
-        self.check_variant("release", "app-release-unsigned.apk", False)
+        # With keystore.properties present the release APK is signed.
+        signed = APK_DIR / "release" / "app-release.apk"
+        filename = signed.name if signed.exists() else "app-release-unsigned.apk"
+        self.check_variant("release", filename, False)
 
 
 if __name__ == "__main__":

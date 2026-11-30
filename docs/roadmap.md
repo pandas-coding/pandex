@@ -253,6 +253,61 @@ core 增加「平台包裹的 VEK」接口（core 不直接调平台 SDK，密�
 **验收**：core 测试（平台密钥路径的状态机与清零）；Android 真机指纹/面部解锁往返、
 重启后强制主密码；Windows Hello 在 CI 不可测，记录为手测项。构建链回归。
 
+### P8 Android 验收记录（2026-12-01）
+
+范围说明：本记录覆盖 P8 的 **Android 部分**（用户指定优先）；Windows Hello
+（Rust `windows` crate）为 P8 剩余待办，未开工。
+
+实现：
+
+- core：`export_vek()`（解锁态、仅供同进程宿主平台包裹）、
+  `unlock_with_platform_key(vek)`（内容 AEAD tag 仍为门槛；错误 VEK →
+  `InvalidPassword`、畸形 → 新错误变体 `InvalidPlatformKey`）、
+  `Snapshot.platform_unlock_available` + `set_platform_unlock_available`
+  （宿主注入能力报告，core 不探测硬件）。平台解锁复用 `enter_unlocked`/`lock`
+  清零与 P7 活动时间线。
+- 宿主通道：NSH 0.6.1 的 `host.call/on` 仅 JS 面可用，纯 Rust 薄壳改走公开
+  URL 通道——app→宿主 `open_url("pandex://host/…")`（`OpenUrlHandler` 拦截）、
+  宿主→app `NshView.openUrl("pandex://app/…")`（`next_url_scheme_open()`）。
+  `nsh.json` 增 `schemes: ["pandex"]` 与 `capabilities.openUrl.schemes`。
+  每进程随机 token 防外部 ACTION_VIEW 注入；不注册 pandex intent-filter。
+- 薄壳：`hello` 能力握手、启用/禁用/生物识别解锁按钮（能力可用时显示）、
+  主密码解锁后 `rearm`、错误横幅补到 vault 页；VEK hex 用后 zeroize。
+- Kotlin 宿主：新增 `BiometricUnlock.kt`——Keystore AES-256-GCM（StrongBox
+  优先、回退 TEE；auth-per-use + `setUnlockedDeviceRequired`）、framework
+  `BiometricPrompt`（API 28+，零新增依赖，宿主保持 plain Activity）、
+  `biometric-vek.wrap`（60B/0600 原子写）、BOOT_COUNT 重启锁、录入变化
+  密钥失效自动撤销。`MainActivity` 仅接线 `setOpenUrlHandler`；Manifest 增
+  `USE_BIOMETRIC`。threat-model 增「平台硬件密钥与生物识别（P8 Android 定稿）」。
+- 顺带修复：`test_m0_autofill_apk.py` 写死 `app-release-unsigned.apk`，
+  release 签名落地后本机产物为 `app-release.apk`，改为按实际产物选择。
+
+验证：
+
+- 本地基线（WSL）：`cargo fmt --check` ✓、`cargo clippy --workspace --all-targets
+  --locked -D warnings` ✓、`cargo test --workspace --locked` ✓（core 57 passed：
+  新增 8 个平台密钥测试——roundtrip、错误/畸形 VEK 拒绝、锁定态 export 拒绝、
+  篡改检测、跨重开、活动时间线与自动锁清零、能力快照）；`nsh test` ✓ 12 用例
+  （新增 4：宿主通道启用→解锁往返（从 `openedUrls` 取回 VEK 再注入）、重启
+  boot-lock 与 rearm、错误 token 注入被忽略、错误 VEK 拒绝与错误报告）。
+- Android 构建链（WSL 本地）：`nsh package --target android --abi arm64-v8a` ✓ →
+  刷新 jniLibs/assets ✓ → `gradle :app:assembleDebug :app:assembleRelease
+  :autofill:lintDebug` ✓（Kotlin 零警告）→ `test_m0_autofill_apk.py` ✓ 2/2。
+  产物 sanity：libnsh.so 含 `pandex://host/biometric/unlock` 等新通道字符串。
+- Android 真机（BVL-AN16，WiFi adb，debug 包）：创建库 → 启用生物识别
+  （系统人脸/指纹验证一次）→ `biometric-vek.wrap` 60B/0600 ✓；添加条目 →
+  锁定 → 生物识别解锁 → 条目恢复、列表无明文密码 ✓；Home 退后台 3s 回前台
+  立即回锁（P7 回归）✓；Disable → wrap 与 Keystore 密钥删除、按钮还原 ✓；
+  **`adb reboot` 重启** → 启动后无生物识别按钮（强制主密码）✓ → 主密码解锁
+  （rearm）→ 再锁定后生物识别按钮恢复 ✓ → 重启后生物识别实际解锁成功、
+  条目恢复 ✓。`vault.pandex` 338B/0600/`PANDEX` magic、无 GitHub/octocat/
+  明文密码泄漏 ✓。荣耀系统级生物识别弹窗 uiautomator 不可见（系统窗口），
+  以 logcat + 用户配合验证。
+- Windows 构建链（GitHub Actions）：待提交推送后记录。
+
+**结论**：P8 Android 验收通过（core 状态机/清零、nsh 宿主通道模拟、真机
+启用/解锁/撤销/重启策略全闭环、构建链回归）。P8 剩余 = Windows Hello（手测项）。
+
 ## P9 UniFFI C-ABI 门面
 
 **范围**：新 crate `crates/pandex-ffi`（门面独立成 crate，core 保持 `#![forbid(unsafe_code)]`），
@@ -332,7 +387,7 @@ Windows CI 打包链含宿主注册产物；构建链回归。
 - [x] P5 加密基础（含 threat-model 定稿）
 - [x] P6 数据模型 + 持久化（含 Proton 风格 UI 刷新与刘海安全区修复）
 - [x] P7 超时自动锁定（含会话加固与 Proton Pass 风格应用图标）
-- [ ] P8 生物识别 + 平台密钥管理
+- [ ] P8 生物识别 + 平台密钥管理（Android ✓ 2026-12-01；Windows Hello 待办）
 - [ ] P9 UniFFI 门面
 - [ ] P10 Android Autofill 真实接入
 - [ ] P11 浏览器扩展 + Native Messaging

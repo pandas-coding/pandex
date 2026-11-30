@@ -58,6 +58,27 @@ Activity 自身的 `FLAG_SECURE` 不继承到 NSH 弹窗/PopupWindow 的独立�
 实现（返回同 delegate 的新包装层）。真机验证：主窗口与弹窗窗口 `fl=` 均含
 `SECURE`，最近任务缩略图空白。
 
+## 生物识别解锁（P8）
+
+`BiometricUnlock.kt`（`:app`）是生物识别的宿主半区：core 持有 VEK 与全部安全
+决策，宿主只负责 Keystore 包裹与 `BiometricPrompt`。
+
+- **通道**：纯 Rust 薄壳没有 `host.call/on`（NSH 0.6.1 仅 JS 面），走公开 URL
+  通道——app `open_url("pandex://host/…")` 由 `MainActivity` 的
+  `setOpenUrlHandler` 拦截；回复经 `NshView.openUrl("pandex://app/…?token=…")`
+  回到 app 的 `next_url_scheme_open()`。token 每进程随机，防外部注入；
+  不注册 `pandex` intent-filter。
+- **Keystore**：AES-256-GCM，StrongBox 优先（不可用回退 TEE），
+  auth-per-use（`AUTH_BIOMETRIC_STRONG`）+ `setUnlockedDeviceRequired`；
+  包裹落盘 `filesDir/biometric-vek.wrap`（iv[12]+密文[48]，0600，原子写）。
+- **framework BiometricPrompt**（API 28+）而非 androidx.biometric：宿主是
+  plain Activity，零新增依赖；API < 28 报告不可用。荣耀的系统级验证弹窗
+  uiautomator 不可见，调试看 `logcat -s PandexBiometric`（只记命令名/错误码）。
+- **重启策略**：wrap 记录 `BOOT_COUNT`，重启后强制主密码；主密码解锁后
+  app 发 `rearm` 恢复生物识别。生物识别录入变化 → 密钥永久失效 → 自动撤销。
+- 策略定稿见 [../../docs/threat-model.md](../../docs/threat-model.md)
+  「平台硬件密钥与生物识别」。
+
 ## 与官方 AppActivity 的已知差异（spike 取舍）
 
 - 不调 `useStandaloneLimits()`（package-private）：只影响 JS VM 限额，纯 Rust

@@ -42,6 +42,10 @@ class MainActivity : Activity() {
         val v = NshView(this)
         view = v
         setContentView(v)
+        // P8: the app's pandex://host/... URLs drive the Keystore/biometric
+        // path; replies go back through openUrl (pandex://app/...?token=...).
+        val biometric = BiometricUnlock(this) { url -> v.openUrl(url) }
+        v.setOpenUrlHandler { url -> biometric.handle(url) }
         v.handleNotificationIntent(intent)
         if (state == null) v.handleUrlSchemeIntent(intent)
         v.runRustApp("nsh")

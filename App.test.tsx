@@ -133,6 +133,105 @@ test("going to background locks immediately and stays locked", async () => {
   expect(app.texts()).not.toContain("Add entry");
 });
 
+// P8: the biometric path talks to the embedding host over pandex:// URLs
+// (headless: openWithUrl plays the host, openedUrls records the app's side).
+test("biometric unlock roundtrip through the host channel", async () => {
+  const app = await open(".");
+  await createVault(app);
+  // Without a host report there is no biometric UI.
+  expect(app.texts()).not.toContain("Enable biometric unlock");
+
+  await app.openWithUrl(
+    "pandex://app/hello?token=t0k&available=1&enrolled=0&bootlocked=0",
+  );
+  expect(app.texts()).toContain("Enable biometric unlock");
+
+  // Enabling exports the VEK to the host for its platform wrap.
+  await app.press("Enable biometric unlock");
+  const enable = app
+    .openedUrls()
+    .find((u) => u.startsWith("pandex://host/biometric/enable?vek="));
+  expect(enable).toBeTruthy();
+  const vek = enable.split("vek=")[1];
+  expect(vek.length).toBe(64);
+
+  await app.openWithUrl("pandex://app/biometric/enabled?token=t0k");
+  expect(app.texts()).toContain("Disable biometric unlock");
+
+  // Locked: the host unwraps the VEK after a biometric and hands it back.
+  await app.press("Lock");
+  expect(app.texts()).toContain("Unlock with biometrics");
+  await app.press("Unlock with biometrics");
+  expect(app.openedUrls()).toContain("pandex://host/biometric/unlock");
+
+  await app.openWithUrl(`pandex://app/biometric/unlocked?token=t0k&vek=${vek}`);
+  expect(app.texts()).toContain("Vault");
+  expect(app.texts()).not.toContain("Unlock your vault");
+});
+
+test("reboot forces master password and re-arms after it", async () => {
+  const app = await open(".");
+  await createVault(app);
+  await app.openWithUrl(
+    "pandex://app/hello?token=t0k&available=1&enrolled=1&bootlocked=1",
+  );
+  await app.press("Lock");
+  expect(app.texts()).not.toContain("Unlock with biometrics");
+
+  await app.type("id:master-password", "correct horse");
+  await app.press("Unlock");
+  expect(app.openedUrls()).toContain("pandex://host/biometric/rearm");
+
+  // The host confirms the boot lock cleared: biometrics are offered again.
+  await app.openWithUrl(
+    "pandex://app/biometric/status?token=t0k&available=1&enrolled=1&bootlocked=0",
+  );
+  await app.press("Lock");
+  expect(app.texts()).toContain("Unlock with biometrics");
+});
+
+test("host messages without the launch token are ignored", async () => {
+  const app = await open(".");
+  await createVault(app);
+  await app.openWithUrl(
+    "pandex://app/hello?token=t0k&available=1&enrolled=1&bootlocked=0",
+  );
+  await app.press("Lock");
+  expect(app.texts()).toContain("Unlock with biometrics");
+
+  // An injected unlock (wrong token) neither unlocks nor errors.
+  await app.openWithUrl(
+    `pandex://app/biometric/unlocked?token=evil&vek=${"00".repeat(32)}`,
+  );
+  expect(app.texts()).toContain("Unlock your vault");
+  expect(app.texts()).not.toContain(
+    "Biometric unlock failed. Use your master password.",
+  );
+});
+
+test("a wrong platform VEK is rejected and the error report shows", async () => {
+  const app = await open(".");
+  await createVault(app);
+  await app.openWithUrl(
+    "pandex://app/hello?token=t0k&available=1&enrolled=1&bootlocked=0",
+  );
+  await app.press("Lock");
+
+  await app.openWithUrl(
+    `pandex://app/biometric/unlocked?token=t0k&vek=${"ab".repeat(32)}`,
+  );
+  expect(app.texts()).toContain("Biometric unlock failed. Use your master password.");
+  expect(app.texts()).toContain("Unlock your vault");
+
+  // The host's failure report surfaces; a user cancel stays silent.
+  const invalidated =
+    "Biometrics changed on this device. Unlock with your master password to re-enable.";
+  await app.openWithUrl("pandex://app/biometric/error?token=t0k&reason=invalidated");
+  expect(app.texts()).toContain(invalidated);
+  await app.openWithUrl("pandex://app/biometric/error?token=t0k&reason=canceled");
+  expect(app.texts()).toContain(invalidated);
+});
+
 test("edit and delete an entry", async () => {
   const app = await open(".");
   await createVault(app);

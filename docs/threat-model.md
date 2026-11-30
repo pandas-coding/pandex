@@ -1,4 +1,4 @@
-# 威胁模型与密钥策略（P5 定稿，P7 增补超时/后台锁定）
+# 威胁模型与密钥策略（P5 定稿，P7 增补超时/后台锁定，P8 增补平台硬件密钥）
 
 本文定稿威胁模型、KDF 参数、密钥层级、锁定与敏感内存清零策略，关闭
 [architecture.md](architecture.md) 待定事项中的威胁模型/密钥相关条目。
@@ -113,6 +113,54 @@ core 不为安全决策读系统时钟（条目元数据时间戳除外），hea
   失焦为 Inactive。睡眠唤醒经 `wakeCount()`/lifecycle 复查。**无能力缺口**。
 - 锁定后 UI 清空主密码与条目表单的全部明文信号（薄壳 `clear_secrets`）。
 
+## 平台硬件密钥与生物识别（P8 Android 定稿）
+
+生物识别只是解锁便捷路径，**主密码仍是最终恢复手段**。core 不直接调平台 SDK：
+密钥材料经宿主注入（`export_vek` / `unlock_with_platform_key`，FFI 可描述）。
+
+密钥层级扩展：
+
+- 解锁态 core 经 `export_vek()` 把 VEK 副本交给**同进程**宿主；宿主用 Android
+  Keystore 的 AES-256-GCM 密钥包裹后落盘 `filesDir/biometric-vek.wrap`
+  （`iv[12] || GCM(VEK)[48]`，60 字节，0600）。主密码包裹的 `WrappedVek` 不变。
+- Keystore 密钥：`setUserAuthenticationRequired(true)`，API 30+
+  `setUserAuthenticationParameters(0, AUTH_BIOMETRIC_STRONG)`（28–29 为
+  auth-per-use），`setUnlockedDeviceRequired(true)`；**StrongBox 优先**，
+  `StrongBoxUnavailableException` 回退 TEE。生物识别录入变化使密钥永久失效
+  （默认 `setInvalidatedByBiometricEnrollment(true)`）。
+- 启用（enroll）本身需要一次生物识别验证：auth-bound 密钥的加密操作同样要求
+  认证，宿主以 `BiometricPrompt.CryptoObject` 绑定。
+- 解锁：宿主 `BiometricPrompt` 成功后解包裹 VEK 注入 core；**内容 AEAD tag
+  仍是门槛**——错误/篡改的 VEK → `InvalidPassword`，畸形参数 →
+  `InvalidPlatformKey`。平台解锁与主密码解锁共用 `enter_unlocked`/`lock`
+  清零路径与 P7 活动时间线。
+- **重启策略**：包裹时记录 `Settings.Global.BOOT_COUNT`；重启后计数不符即
+  隐藏生物识别、强制主密码。主密码解锁后薄壳发 `rearm`，宿主更新计数恢复
+  生物识别。`setUnlockedDeviceRequired(true)` 另要求重启后先以设备凭据解锁。
+- **可撤销**：Disable 删除 wrap 与 Keystore 密钥；生物识别录入变化 →
+  `KeyPermanentlyInvalidatedException` → 自动删除 wrap 并提示以主密码重新启用。
+- 能力查询：`Snapshot.platform_unlock_available` 由宿主报告注入
+  （设备能力 ∧ 已启用 ∧ 未重启锁定），core 不做硬件探测。
+
+宿主通道（NSH 0.6.1 公开 API；纯 Rust 组件无 `host.call/on`，那是 JS 面）：
+
+- app→宿主：`open_url("pandex://host/…")`，宿主 `OpenUrlHandler` 拦截；
+  宿主→app：`NshView.openUrl("pandex://app/…")` → `next_url_scheme_open()`。
+  `nsh.json` 声明 `schemes: ["pandex"]` 与 `capabilities.openUrl.schemes`。
+- **防注入**：宿主每进程启动生成随机 token（`hello` 确立），宿主→app 消息
+  必须携带正确 token，否则丢弃；不注册 `pandex` intent-filter，外部
+  ACTION_VIEW 注入的 URL 过不了 token 校验。
+- 已接受的限制：VEK 以 hex 字符串跨 Rust↔Kotlin（仅主进程内，信任边界不变）；
+  JVM 字符串不可变、无法清零，`ByteArray` 用后立即填零，日志只记命令名与
+  错误码、永不记密钥材料。系统生物识别弹窗为系统窗口、不显示库内容；
+  应用窗口 FLAG_SECURE 全覆盖不变（M0 门槛 2）。
+- 宿主选用 framework `BiometricPrompt`（API 28+）而非 androidx.biometric：
+  宿主是 plain Activity（非 FragmentActivity），零新增依赖；API < 28 报告
+  不可用，回退纯主密码。
+
+Windows Hello（P8 剩余项，待办）：验证后取 DPAPI 保护的 VEK；无 Hello 设备
+回退纯主密码。CI 不可测，列为手测项。
+
 ## 信任边界
 
 主进程持有 VEK；autofill / 浏览器扩展经 UniFFI（P9）只拿按域名过滤、可撤销的条目
@@ -130,5 +178,6 @@ core 不为安全决策读系统时钟（条目元数据时间戳除外），hea
 
 - ~~库文件格式 / 存储~~：已于 P6 定稿（见上）；备份与迁移机制仍待定。
 - ~~后台 / 超时锁定策略细节~~：已于 P7 定稿（见上）。
-- 平台硬件密钥（Keystore / Windows Hello）与生物识别 → P8。
+- ~~平台硬件密钥（Android Keystore）与生物识别~~：已于 P8 Android 定稿（见上）；
+  Windows Hello 为 P8 剩余待办。
 - 同步范围与冲突策略 → P12。

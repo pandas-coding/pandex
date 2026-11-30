@@ -20,6 +20,7 @@ use nsh_core::prelude::*;
 use pandex_core::{
     Core, EntryDraft, EntrySummary, Error, FileStore, MemoryStore, Snapshot, VaultStore,
 };
+use zeroize::Zeroize;
 
 #[native_module("pandex/native")]
 fn native(registry: &mut Registry) {
@@ -56,6 +57,11 @@ pub fn App() -> impl IntoElement {
     let f_title = signal(String::new());
     let f_username = signal(String::new());
     let f_password = signal(String::new());
+    // P8 biometric unlock: the host's report of its platform-key path.
+    let bio_available = signal(false);
+    let bio_enrolled = signal(false);
+    let bio_boot_locked = signal(false);
+    let bio_token = signal(String::new());
 
     let refresh: Rc<dyn Fn()> = {
         let state = Rc::clone(&state);
@@ -120,6 +126,112 @@ pub fn App() -> impl IntoElement {
         }
     });
 
+    // P8 host channel: `pandex://host/...` URLs go to the Kotlin host (its
+    // OpenUrlHandler), `pandex://app/...` URLs come back through
+    // next_url_scheme_open. Every host message carries a per-launch token
+    // (established by `hello`) so a URL injected from outside the process
+    // (an ACTION_VIEW intent) cannot drive the unlock path.
+    {
+        let state = Rc::clone(&state);
+        let refresh = Rc::clone(&refresh);
+        let touch = Rc::clone(&touch);
+        spawn(async move {
+            drop(open_url("pandex://host/hello"));
+            loop {
+                let url = next_url_scheme_open().await;
+                let Some((cmd, params)) = app_message(&url) else {
+                    continue;
+                };
+                let token = param(&params, "token").unwrap_or_default();
+                if cmd == "hello" {
+                    bio_token.set(token);
+                } else if token.is_empty() || token != bio_token.get() {
+                    continue;
+                }
+                match cmd.as_str() {
+                    "hello" | "biometric/status" => {
+                        let available = param(&params, "available").as_deref() == Some("1");
+                        let enrolled = param(&params, "enrolled").as_deref() == Some("1");
+                        let boot_locked = param(&params, "bootlocked").as_deref() == Some("1");
+                        bio_available.set(available);
+                        bio_enrolled.set(enrolled);
+                        bio_boot_locked.set(boot_locked);
+                        state
+                            .core
+                            .borrow_mut()
+                            .set_platform_unlock_available(available && enrolled && !boot_locked);
+                        refresh();
+                    }
+                    "biometric/enabled" => {
+                        bio_enrolled.set(true);
+                        bio_boot_locked.set(false);
+                        state
+                            .core
+                            .borrow_mut()
+                            .set_platform_unlock_available(bio_available.get());
+                        refresh();
+                    }
+                    "biometric/disabled" => {
+                        bio_enrolled.set(false);
+                        state.core.borrow_mut().set_platform_unlock_available(false);
+                        refresh();
+                    }
+                    "biometric/unlocked" => {
+                        let Some(mut vek) = param(&params, "vek").and_then(|s| hex_decode(&s))
+                        else {
+                            error.set(biometric_error_message("badkey"));
+                            continue;
+                        };
+                        let result = state.core.borrow_mut().unlock_with_platform_key(&vek);
+                        vek.zeroize();
+                        match result {
+                            Ok(()) => {
+                                error.set(String::new());
+                                touch();
+                                refresh();
+                            }
+                            Err(_) => error.set(biometric_error_message("failed")),
+                        }
+                    }
+                    "biometric/error" => {
+                        let reason = param(&params, "reason").unwrap_or_default();
+                        if reason != "canceled" {
+                            error.set(biometric_error_message(&reason));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+    let bio_unlock: Rc<dyn Fn()> = {
+        let touch = Rc::clone(&touch);
+        Rc::new(move || {
+            touch();
+            drop(open_url("pandex://host/biometric/unlock"));
+        })
+    };
+    let bio_enable: Rc<dyn Fn()> = {
+        let core = Rc::clone(&state.core);
+        Rc::new(move || {
+            let mut vek = match core.borrow().export_vek() {
+                Ok(v) => v,
+                Err(e) => {
+                    error.set(error_message(e));
+                    return;
+                }
+            };
+            let hex = hex_encode(&vek);
+            vek.zeroize();
+            drop(open_url(format!(
+                "pandex://host/biometric/enable?vek={hex}"
+            )));
+        })
+    };
+    let bio_disable: Rc<dyn Fn()> = Rc::new(move || {
+        drop(open_url("pandex://host/biometric/disable"));
+    });
+
     let create: Rc<dyn Fn()> = {
         let core = Rc::clone(&state.core);
         let refresh = Rc::clone(&refresh);
@@ -157,6 +269,11 @@ pub fn App() -> impl IntoElement {
                 Ok(()) => {
                     password.set(String::new());
                     error.set(String::new());
+                    // A master-password unlock re-arms the platform path
+                    // after a reboot (the host clears its boot lock).
+                    if bio_enrolled.get() {
+                        drop(open_url("pandex://host/biometric/rearm"));
+                    }
                     touch();
                     refresh();
                 }
@@ -304,12 +421,19 @@ pub fn App() -> impl IntoElement {
                         let cancel_form = Rc::clone(&cancel_form);
                         let delete = Rc::clone(&delete);
                         let touch = Rc::clone(&touch);
+                        let bio_unlock = Rc::clone(&bio_unlock);
+                        let bio_enable = Rc::clone(&bio_enable);
+                        let bio_disable = Rc::clone(&bio_disable);
                         move || {
                             let state_unlock = Rc::clone(&state);
                             let unlock_screen = {
                                 let unlock = Rc::clone(&unlock);
                                 let touch = Rc::clone(&touch);
+                                let bio_unlock = Rc::clone(&bio_unlock);
+                                let state_bio = Rc::clone(&state);
                                 move || {
+                                    let bio_unlock = Rc::clone(&bio_unlock);
+                                    let state_bio = Rc::clone(&state_bio);
                                     view()
                                         .flex_1()
                                         .justify_center()
@@ -342,6 +466,22 @@ pub fn App() -> impl IntoElement {
                                         ))
                                         .child(error_banner(error))
                                         .child(button("Unlock", true, true, Rc::clone(&unlock)))
+                                        .child(when(
+                                            move || {
+                                                state_bio
+                                                    .snapshot
+                                                    .get()
+                                                    .platform_unlock_available
+                                            },
+                                            move || {
+                                                button(
+                                                    "Unlock with biometrics",
+                                                    false,
+                                                    true,
+                                                    Rc::clone(&bio_unlock),
+                                                )
+                                            },
+                                        ))
                                 }
                             };
                             let vault_screen = {
@@ -353,10 +493,14 @@ pub fn App() -> impl IntoElement {
                                 let cancel_form = Rc::clone(&cancel_form);
                                 let delete = Rc::clone(&delete);
                                 let touch = Rc::clone(&touch);
+                                let bio_enable = Rc::clone(&bio_enable);
+                                let bio_disable = Rc::clone(&bio_disable);
                                 move || {
                                     let entries = state.entries;
                                     let open_edit = Rc::clone(&open_edit);
                                     let delete = Rc::clone(&delete);
+                                    let bio_enable = Rc::clone(&bio_enable);
+                                    let bio_disable = Rc::clone(&bio_disable);
                                     let list = move || {
                                         let open_edit = Rc::clone(&open_edit);
                                         let delete = Rc::clone(&delete);
@@ -543,6 +687,40 @@ pub fn App() -> impl IntoElement {
                                                 ),
                                         )
                                         .child(when(move || form_open.get(), form).otherwise(list))
+                                        .child(when(
+                                            move || !form_open.get(),
+                                            move || error_banner(error),
+                                        ))
+                                        .child(when(
+                                            move || !form_open.get() && bio_available.get(),
+                                            move || {
+                                                when(
+                                                    move || bio_enrolled.get(),
+                                                    {
+                                                        let bio_disable = Rc::clone(&bio_disable);
+                                                        move || {
+                                                            button(
+                                                                "Disable biometric unlock",
+                                                                false,
+                                                                true,
+                                                                Rc::clone(&bio_disable),
+                                                            )
+                                                        }
+                                                    },
+                                                )
+                                                .otherwise({
+                                                    let bio_enable = Rc::clone(&bio_enable);
+                                                    move || {
+                                                        button(
+                                                            "Enable biometric unlock",
+                                                            false,
+                                                            true,
+                                                            Rc::clone(&bio_enable),
+                                                        )
+                                                    }
+                                                })
+                                            },
+                                        ))
                                 }
                             };
                             when(move || state_unlock.snapshot.get().is_locked, unlock_screen)
@@ -761,5 +939,57 @@ fn error_message(e: Error) -> String {
         Error::Locked => "The vault is locked.".to_owned(),
         Error::NotFound => "Entry not found.".to_owned(),
         Error::Crypto => "A cryptographic operation failed.".to_owned(),
+        Error::InvalidPlatformKey => {
+            "Biometric unlock failed. Use your master password.".to_owned()
+        }
     }
+}
+
+/// The host's biometric failure report (P8): `canceled` is silent, the rest
+/// fall back to the master password.
+fn biometric_error_message(reason: &str) -> String {
+    match reason {
+        "invalidated" => {
+            "Biometrics changed on this device. Unlock with your master password to re-enable."
+                .to_owned()
+        }
+        _ => "Biometric unlock failed. Use your master password.".to_owned(),
+    }
+}
+
+/// Parse a `pandex://app/<cmd>?k=v&...` message from the host. Values are
+/// hex/flags only, so no percent-decoding is needed.
+fn app_message(url: &str) -> Option<(String, Vec<(String, String)>)> {
+    let rest = url.strip_prefix("pandex://app/")?;
+    let (cmd, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let params = query
+        .split('&')
+        .filter(|kv| !kv.is_empty())
+        .filter_map(|kv| {
+            let (k, v) = kv.split_once('=')?;
+            Some((k.to_owned(), v.to_owned()))
+        })
+        .collect();
+    Some((cmd.to_owned(), params))
+}
+
+fn param(params: &[(String, String)], key: &str) -> Option<String> {
+    params
+        .iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.clone())
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn hex_decode(s: &str) -> Option<Vec<u8>> {
+    if !s.len().is_multiple_of(2) {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
 }
