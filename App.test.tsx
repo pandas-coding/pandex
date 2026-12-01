@@ -232,6 +232,41 @@ test("a wrong platform VEK is rejected and the error report shows", async () => 
   expect(app.texts()).toContain(invalidated);
 });
 
+// P10: the autofill authorization toggle talks to the host over pandex:// URLs
+// (the host writes the flag the main-process ContentProvider reads).
+test("autofill authorization toggle through the host channel", async () => {
+  const app = await open(".");
+  await createVault(app);
+  // Default on, even before the host reports.
+  expect(app.texts()).toContain("Autofill: On");
+
+  await app.openWithUrl("pandex://app/autofill/hello?token=af0&enabled=1");
+  expect(app.texts()).toContain("Autofill: On");
+
+  // Toggle off: the app asks the host to disable; the host confirms.
+  await app.press("Autofill: On");
+  expect(app.openedUrls()).toContain("pandex://host/autofill/disable");
+  await app.openWithUrl("pandex://app/autofill/status?token=af0&enabled=0");
+  expect(app.texts()).toContain("Autofill: Off");
+
+  // Toggle back on.
+  await app.press("Autofill: Off");
+  expect(app.openedUrls()).toContain("pandex://host/autofill/enable");
+  await app.openWithUrl("pandex://app/autofill/status?token=af0&enabled=1");
+  expect(app.texts()).toContain("Autofill: On");
+});
+
+test("autofill host messages without the launch token are ignored", async () => {
+  const app = await open(".");
+  await createVault(app);
+  await app.openWithUrl("pandex://app/autofill/hello?token=af0&enabled=1");
+
+  // An injected status (wrong token) must not flip the authorization.
+  await app.openWithUrl("pandex://app/autofill/status?token=evil&enabled=0");
+  expect(app.texts()).toContain("Autofill: On");
+  expect(app.texts()).not.toContain("Autofill: Off");
+});
+
 test("edit and delete an entry", async () => {
   const app = await open(".");
   await createVault(app);
@@ -239,6 +274,7 @@ test("edit and delete an entry", async () => {
   await app.type("id:entry-title", "GitHub");
   await app.type("id:entry-username", "octocat");
   await app.type("id:entry-password", "old-pw");
+  await app.type("id:entry-url", "https://github.com");
   await app.press("Save");
   expect(app.texts()).toContain("GitHub");
 
@@ -247,6 +283,7 @@ test("edit and delete an entry", async () => {
   expect(app.texts()).toContain("Edit entry");
   expect(app.value("id:entry-title")).toBe("GitHub");
   expect(app.value("id:entry-password")).toBe("old-pw");
+  expect(app.value("id:entry-url")).toBe("https://github.com");
 
   await app.clear("id:entry-title");
   await app.type("id:entry-title", "GitHub Enterprise");

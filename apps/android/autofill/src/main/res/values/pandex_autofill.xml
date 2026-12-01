@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="pandex_autofill_service">Pandex Autofill</string>
+    <string name="pandex_unlock_title">Unlock Pandex</string>
+    <string name="pandex_unlock_subtitle">Confirm it\'s you to fill your logins</string>
+    <string name="pandex_unlock_button">Unlock</string>
+    <string name="pandex_unlock_cancel">Cancel</string>
+</resources>

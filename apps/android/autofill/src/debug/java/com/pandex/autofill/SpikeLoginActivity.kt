@@ -12,6 +12,11 @@ import android.widget.TextView
 internal const val DEMO_USERNAME = "pandex-m0@example.invalid"
 internal const val DEMO_PASSWORD = "m0-demo-not-a-secret"
 
+/**
+ * Debug-only test login fixture (kept from the M0 spike). Its username and
+ * password fields carry autofill hints so the real Pandex service can fill
+ * them during on-device end-to-end tests. Not present in release.
+ */
 class SpikeLoginActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)

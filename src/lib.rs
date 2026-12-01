@@ -57,11 +57,16 @@ pub fn App() -> impl IntoElement {
     let f_title = signal(String::new());
     let f_username = signal(String::new());
     let f_password = signal(String::new());
+    // P10: the login's website (or native app package) — autofill matches on it.
+    let f_url = signal(String::new());
     // P8 biometric unlock: the host's report of its platform-key path.
     let bio_available = signal(false);
     let bio_enrolled = signal(false);
     let bio_boot_locked = signal(false);
     let bio_token = signal(String::new());
+    // P10 autofill authorization: the host's report of the revocable gate.
+    let af_enabled = signal(true);
+    let af_token = signal(String::new());
 
     let refresh: Rc<dyn Fn()> = {
         let state = Rc::clone(&state);
@@ -91,6 +96,7 @@ pub fn App() -> impl IntoElement {
         f_title.set(String::new());
         f_username.set(String::new());
         f_password.set(String::new());
+        f_url.set(String::new());
     });
     {
         let state = Rc::clone(&state);
@@ -137,6 +143,7 @@ pub fn App() -> impl IntoElement {
         let touch = Rc::clone(&touch);
         spawn(async move {
             drop(open_url("pandex://host/hello"));
+            drop(open_url("pandex://host/autofill/hello"));
             loop {
                 let url = next_url_scheme_open().await;
                 let Some((cmd, params)) = app_message(&url) else {
@@ -145,10 +152,21 @@ pub fn App() -> impl IntoElement {
                 let token = param(&params, "token").unwrap_or_default();
                 if cmd == "hello" {
                     bio_token.set(token);
-                } else if token.is_empty() || token != bio_token.get() {
+                } else if cmd == "autofill/hello" {
+                    af_token.set(token);
+                } else if token.is_empty() {
+                    continue;
+                } else if cmd.starts_with("autofill/") {
+                    if token != af_token.get() {
+                        continue;
+                    }
+                } else if token != bio_token.get() {
                     continue;
                 }
                 match cmd.as_str() {
+                    "autofill/hello" | "autofill/status" => {
+                        af_enabled.set(param(&params, "enabled").as_deref() == Some("1"));
+                    }
                     "hello" | "biometric/status" => {
                         let available = param(&params, "available").as_deref() == Some("1");
                         let enrolled = param(&params, "enrolled").as_deref() == Some("1");
@@ -231,6 +249,14 @@ pub fn App() -> impl IntoElement {
     let bio_disable: Rc<dyn Fn()> = Rc::new(move || {
         drop(open_url("pandex://host/biometric/disable"));
     });
+    // P10: flip the host's autofill authorization gate (the provider reads it).
+    let af_toggle: Rc<dyn Fn()> = Rc::new(move || {
+        if af_enabled.get() {
+            drop(open_url("pandex://host/autofill/disable"));
+        } else {
+            drop(open_url("pandex://host/autofill/enable"));
+        }
+    });
 
     let create: Rc<dyn Fn()> = {
         let core = Rc::clone(&state.core);
@@ -299,6 +325,7 @@ pub fn App() -> impl IntoElement {
             f_title.set(String::new());
             f_username.set(String::new());
             f_password.set(String::new());
+            f_url.set(String::new());
             error.set(String::new());
             form_open.set(true);
         })
@@ -315,6 +342,7 @@ pub fn App() -> impl IntoElement {
                     f_title.set(e.title);
                     f_username.set(e.username);
                     f_password.set(e.password);
+                    f_url.set(e.urls.first().cloned().unwrap_or_default());
                     error.set(String::new());
                     form_open.set(true);
                 }
@@ -335,6 +363,12 @@ pub fn App() -> impl IntoElement {
             }
             let username = f_username.get();
             let pw = f_password.get();
+            let url = f_url.get().trim().to_owned();
+            let urls = if url.is_empty() {
+                Vec::new()
+            } else {
+                vec![url]
+            };
             let id = editing_id.get();
             let result = if id.is_empty() {
                 core.borrow_mut()
@@ -342,7 +376,7 @@ pub fn App() -> impl IntoElement {
                         title,
                         username,
                         password: pw,
-                        urls: Vec::new(),
+                        urls,
                         notes: String::new(),
                     })
                     .map(|_| ())
@@ -353,6 +387,7 @@ pub fn App() -> impl IntoElement {
                         e.title = title;
                         e.username = username;
                         e.password = pw;
+                        e.urls = urls;
                         core.borrow_mut().update_entry(e)
                     }
                     Err(e) => Err(e),
@@ -365,6 +400,7 @@ pub fn App() -> impl IntoElement {
                     f_title.set(String::new());
                     f_username.set(String::new());
                     f_password.set(String::new());
+                    f_url.set(String::new());
                     error.set(String::new());
                     refresh();
                 }
@@ -381,6 +417,7 @@ pub fn App() -> impl IntoElement {
             f_title.set(String::new());
             f_username.set(String::new());
             f_password.set(String::new());
+            f_url.set(String::new());
             error.set(String::new());
         })
     };
@@ -424,6 +461,7 @@ pub fn App() -> impl IntoElement {
                         let bio_unlock = Rc::clone(&bio_unlock);
                         let bio_enable = Rc::clone(&bio_enable);
                         let bio_disable = Rc::clone(&bio_disable);
+                        let af_toggle = Rc::clone(&af_toggle);
                         move || {
                             let state_unlock = Rc::clone(&state);
                             let unlock_screen = {
@@ -495,12 +533,14 @@ pub fn App() -> impl IntoElement {
                                 let touch = Rc::clone(&touch);
                                 let bio_enable = Rc::clone(&bio_enable);
                                 let bio_disable = Rc::clone(&bio_disable);
+                                let af_toggle = Rc::clone(&af_toggle);
                                 move || {
                                     let entries = state.entries;
                                     let open_edit = Rc::clone(&open_edit);
                                     let delete = Rc::clone(&delete);
                                     let bio_enable = Rc::clone(&bio_enable);
                                     let bio_disable = Rc::clone(&bio_disable);
+                                    let af_toggle = Rc::clone(&af_toggle);
                                     let list = move || {
                                         let open_edit = Rc::clone(&open_edit);
                                         let delete = Rc::clone(&delete);
@@ -631,6 +671,14 @@ pub fn App() -> impl IntoElement {
                                                             true,
                                                             Rc::clone(&save_form),
                                                             Rc::clone(&touch),
+                                                        ))
+                                                        .child(field(
+                                                            "entry-url",
+                                                            "Website or app package",
+                                                            f_url,
+                                                            false,
+                                                            Rc::clone(&save_form),
+                                                            Rc::clone(&touch),
                                                         )),
                                                 )
                                                 .child(error_banner(error))
@@ -721,6 +769,38 @@ pub fn App() -> impl IntoElement {
                                                 })
                                             },
                                         ))
+                                        .child(when(move || !form_open.get(), {
+                                            let af_toggle = Rc::clone(&af_toggle);
+                                            move || {
+                                                view()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .px_5()
+                                                    .py_3()
+                                                    .rounded(px(12.0))
+                                                    .bg(move || theme().secondary)
+                                                    .active(|s| s.opacity(0.6))
+                                                    .on_press({
+                                                        let af_toggle = Rc::clone(&af_toggle);
+                                                        move || af_toggle()
+                                                    })
+                                                    .child(
+                                                        text(move || {
+                                                            if af_enabled.get() {
+                                                                "Autofill: On"
+                                                            } else {
+                                                                "Autofill: Off"
+                                                            }
+                                                        })
+                                                        .text_size(px(16.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(move || {
+                                                            theme().secondary_foreground
+                                                        }),
+                                                    )
+                                            }
+                                        }))
                                 }
                             };
                             when(move || state_unlock.snapshot.get().is_locked, unlock_screen)

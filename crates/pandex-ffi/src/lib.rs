@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use pandex_core::{Core, EntryDraft, FileStore};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 uniffi::setup_scaffolding!();
 
@@ -123,6 +123,18 @@ impl PandexVault {
         })
     }
 
+    /// A locked vault whose encrypted image is injected directly (P10
+    /// autofill): the bytes come from the main process ContentProvider — the
+    /// authorization gate — so this process never reads the vault file on its
+    /// own. `vault_path` still backs later writes (the save flow).
+    #[uniffi::constructor]
+    pub fn from_image(vault_path: String, image: Vec<u8>) -> Result<Self, PandexError> {
+        let core = Core::from_image(Box::new(FileStore::new(PathBuf::from(vault_path))), image)?;
+        Ok(Self {
+            core: Mutex::new(core),
+        })
+    }
+
     pub fn snapshot(&self) -> VaultSnapshot {
         let snapshot = self.guard().snapshot();
         VaultSnapshot {
@@ -147,16 +159,45 @@ impl PandexVault {
         Ok(())
     }
 
+    /// Unlock with a VEK this process unwrapped from its platform-key wrap
+    /// after a successful biometric (P8/P10). The VEK is obtained locally from
+    /// the Keystore — it never crosses a process boundary — and is zeroized
+    /// here once the core has consumed it. The content AEAD tag still gates
+    /// the unlock. `export_vek` is deliberately not exposed.
+    pub fn unlock_with_platform_key(&self, vek: Vec<u8>) -> Result<(), PandexError> {
+        let mut vek = Zeroizing::new(vek);
+        let result = self.guard().unlock_with_platform_key(&vek);
+        vek.zeroize();
+        result?;
+        Ok(())
+    }
+
     /// Lock and zeroize the VEK and every decrypted entry (core path).
     pub fn lock(&self) {
         self.guard().lock();
     }
 
-    /// Summaries of entries matching `domain` (exact host match; eTLD+1
-    /// merging is P10). Empty while locked or when nothing matches.
+    /// Summaries of entries matching a **web domain** `domain`: exact host
+    /// match or the same registrable domain (eTLD+1, full Public Suffix List).
+    /// Empty while locked or when nothing matches.
     pub fn entries_for_domain(&self, domain: String) -> Vec<EntrySummaryRecord> {
         self.guard()
             .entries_for_domain(&domain)
+            .into_iter()
+            .map(|s| EntrySummaryRecord {
+                id: s.id,
+                title: s.title,
+                username: s.username,
+            })
+            .collect()
+    }
+
+    /// Summaries of entries matching a **native app package name** `host` by
+    /// exact host match only (no eTLD+1 merging, which would let lookalike
+    /// packages phish credentials). Empty while locked or when nothing matches.
+    pub fn entries_for_host(&self, host: String) -> Vec<EntrySummaryRecord> {
+        self.guard()
+            .entries_for_host(&host)
             .into_iter()
             .map(|s| EntrySummaryRecord {
                 id: s.id,
@@ -204,7 +245,7 @@ impl PandexVault {
 #[cfg(test)]
 mod tests {
     use super::{EntryDraftRecord, PandexError, PandexVault};
-    use pandex_core::{Core, EntryDraft, Error, MemoryStore};
+    use pandex_core::{Core, EntryDraft, Error, FileStore, MemoryStore};
 
     const TEST_PASSWORD: &str = "correct horse";
 
@@ -321,11 +362,14 @@ mod tests {
         assert_eq!(facade_matches[0].title, core_matches[0].title);
         assert_eq!(facade_matches[0].username, core_matches[0].username);
         assert_eq!(facade_matches[0].id, facade_id);
+        // A different registrable domain matches nothing (eTLD+1 merging is
+        // per-site: other.example.com would legitimately match example.com).
         assert!(
             vault
-                .entries_for_domain("other.example.com".to_owned())
+                .entries_for_domain("other.example.net".to_owned())
                 .is_empty()
         );
+        assert!(core.entries_for_domain("other.example.net").is_empty());
 
         let fe = vault.entry(facade_id.clone()).unwrap();
         let ce = core.entry(&core_id).unwrap();
@@ -385,6 +429,109 @@ mod tests {
             Err(PandexError::Locked)
         );
         assert_eq!(vault.entry("any".to_owned()), Err(PandexError::Locked));
+
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    /// The autofill path: inject the provider's encrypted image, unlock with a
+    /// locally-unwrapped VEK, query, disclose, and save back to the file.
+    #[test]
+    fn facade_from_image_platform_unlock_and_save() {
+        let path = temp_vault_path("autofill");
+        let source = PandexVault::new(path.to_str().unwrap().to_owned()).unwrap();
+        source.create_vault(TEST_PASSWORD.to_owned()).unwrap();
+        source
+            .add_entry(draft("GitHub", "octocat", "s3cret"))
+            .unwrap();
+        let image = std::fs::read(&path).unwrap();
+        // The VEK a host would unwrap from its Keystore wrap (same process).
+        let vek = {
+            let mut core = Core::new(Box::new(FileStore::new(path.clone()))).unwrap();
+            core.unlock(TEST_PASSWORD).unwrap();
+            core.export_vek().unwrap()
+        };
+        drop(source);
+
+        let autofill = PandexVault::from_image(path.to_str().unwrap().to_owned(), image).unwrap();
+        assert!(autofill.snapshot().is_locked);
+        assert!(
+            autofill
+                .entries_for_domain("github.example.com".to_owned())
+                .is_empty()
+        );
+        autofill.unlock_with_platform_key(vek).unwrap();
+        let matches = autofill.entries_for_domain("github.example.com".to_owned());
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].username, "octocat");
+        let full = autofill.entry(matches[0].id.clone()).unwrap();
+        assert_eq!(full.password, "s3cret");
+
+        // Save flow: a new credential persists atomically to the same file.
+        autofill
+            .add_entry(EntryDraftRecord {
+                title: "GitLab".to_owned(),
+                username: "octocat".to_owned(),
+                password: "other".to_owned(),
+                urls: vec!["https://gitlab.example.com".to_owned()],
+                notes: String::new(),
+            })
+            .unwrap();
+        autofill.lock();
+        drop(autofill);
+
+        let reopened = PandexVault::new(path.to_str().unwrap().to_owned()).unwrap();
+        reopened.unlock(TEST_PASSWORD.to_owned()).unwrap();
+        assert_eq!(reopened.snapshot().item_count, 2);
+
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn facade_platform_unlock_rejects_bad_vek() {
+        let path = temp_vault_path("badvek");
+        let vault = PandexVault::new(path.to_str().unwrap().to_owned()).unwrap();
+        vault.create_vault(TEST_PASSWORD.to_owned()).unwrap();
+        vault.lock();
+        assert_eq!(
+            vault.unlock_with_platform_key(vec![0u8; 31]),
+            Err(PandexError::InvalidPlatformKey)
+        );
+        assert_eq!(
+            vault.unlock_with_platform_key(vec![0u8; 32]),
+            Err(PandexError::InvalidPassword)
+        );
+        assert!(vault.snapshot().is_locked);
+
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn facade_host_query_is_exact_for_packages() {
+        let path = temp_vault_path("hostquery");
+        let vault = PandexVault::new(path.to_str().unwrap().to_owned()).unwrap();
+        vault.create_vault(TEST_PASSWORD.to_owned()).unwrap();
+        vault
+            .add_entry(EntryDraftRecord {
+                title: "Bank".to_owned(),
+                username: "user".to_owned(),
+                password: "pw".to_owned(),
+                urls: vec!["android://com.bank.app".to_owned()],
+                notes: String::new(),
+            })
+            .unwrap();
+
+        assert_eq!(vault.entries_for_host("com.bank.app".to_owned()).len(), 1);
+        assert!(
+            vault
+                .entries_for_host("com.evil.bank.app".to_owned())
+                .is_empty()
+        );
+        // The web-domain query merges; the host query must not.
+        assert!(
+            !vault
+                .entries_for_domain("com.evil.bank.app".to_owned())
+                .is_empty()
+        );
 
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }

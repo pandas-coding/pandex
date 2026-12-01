@@ -159,6 +159,24 @@ impl Core {
         })
     }
 
+    /// A locked core whose encrypted image is injected directly instead of
+    /// being read from `store` (P10): the autofill process receives the image
+    /// through the main process ContentProvider — the authorization gate —
+    /// and never reads the vault file on its own. `store` still backs later
+    /// writes (the save flow). The image is structure-validated up front.
+    pub fn from_image(store: Box<dyn VaultStore>, bytes: Vec<u8>) -> Result<Self, Error> {
+        VaultImage::parse(&bytes)?;
+        Ok(Self {
+            store,
+            raw: Some(bytes),
+            unlocked: None,
+            policy: LockPolicy::default(),
+            last_activity: None,
+            backgrounded_at: None,
+            platform_unlock_available: false,
+        })
+    }
+
     /// Replace the auto-lock policy; the next [`Core::tick`] enforces it.
     pub fn set_lock_policy(&mut self, policy: LockPolicy) {
         self.policy = policy;
@@ -273,6 +291,7 @@ impl Core {
         if password.is_empty() {
             return Err(Error::EmptyPassword);
         }
+        self.refresh_image()?;
         let bytes = self.raw.as_ref().ok_or(Error::NoVault)?;
         let image = VaultImage::parse(bytes)?;
         let wrapped = &image.wrapped;
@@ -307,6 +326,7 @@ impl Core {
     /// malformed argument [`Error::InvalidPlatformKey`]. The master password
     /// remains the recovery path; this is only a convenience unlock.
     pub fn unlock_with_platform_key(&mut self, vek: &[u8]) -> Result<(), Error> {
+        self.refresh_image()?;
         let bytes = self.raw.as_ref().ok_or(Error::NoVault)?;
         if vek.len() != VEK_LEN {
             return Err(Error::InvalidPlatformKey);
@@ -377,15 +397,31 @@ impl Core {
     }
 
     /// The domain-filtered list projection for the autofill/extension trust
-    /// boundary (P9): summaries of entries with at least one URL whose host
-    /// equals `domain` (case-insensitive exact match; eTLD+1 merging is P10).
-    /// An empty domain matches nothing; while locked the result is empty,
-    /// exactly as [`Core::entries`]. Never carries passwords.
+    /// boundary (P9/P10), for **web domains**: summaries of entries with at
+    /// least one URL whose host matches `domain` — case-insensitive exact host
+    /// match, or the same registrable domain (eTLD+1) under the full Public
+    /// Suffix List. An empty domain matches nothing; while locked the result
+    /// is empty, exactly as [`Core::entries`]. Never carries passwords.
     pub fn entries_for_domain(&self, domain: &str) -> Vec<EntrySummary> {
-        if domain.is_empty() {
+        self.entries_matching(domain, host_matches)
+    }
+
+    /// Exact-host query for **native app package names** (P10). eTLD+1 merging
+    /// is deliberately NOT applied: package names are not web domains, and
+    /// merging them would let a lookalike package (`com.evil.bank.app`) share
+    /// a registrable domain with the real one (`com.bank.app`) and phish its
+    /// credentials. Only a case-insensitive exact host match counts.
+    pub fn entries_for_host(&self, host: &str) -> Vec<EntrySummary> {
+        self.entries_matching(host, |entry_host, query| {
+            entry_host.eq_ignore_ascii_case(query)
+        })
+    }
+
+    fn entries_matching(&self, query: &str, matcher: fn(&str, &str) -> bool) -> Vec<EntrySummary> {
+        if query.is_empty() {
             return Vec::new();
         }
-        let domain = domain.to_ascii_lowercase();
+        let query = query.to_ascii_lowercase();
         match &self.unlocked {
             None => Vec::new(),
             Some(unlocked) => unlocked
@@ -395,7 +431,7 @@ impl Core {
                     e.urls
                         .iter()
                         .filter_map(|u| url_host(u))
-                        .any(|h| h.eq_ignore_ascii_case(&domain))
+                        .any(|h| matcher(h, &query))
                 })
                 .map(Entry::summary)
                 .collect(),
@@ -482,6 +518,21 @@ impl Core {
             .map(|image| image.wrapped)
     }
 
+    /// Re-read the encrypted image from the store while locked (P10): the
+    /// autofill process may have persisted new entries straight to the vault
+    /// file while this process was locked, so every unlock path starts from
+    /// the latest ciphertext instead of the image cached at construction.
+    /// Reads ciphertext only; a missing image keeps the cached one.
+    fn refresh_image(&mut self) -> Result<(), Error> {
+        if self.unlocked.is_some() {
+            return Ok(());
+        }
+        if let Some(bytes) = self.store.load().map_err(|_| Error::Storage)? {
+            self.raw = Some(bytes);
+        }
+        Ok(())
+    }
+
     /// Re-encrypt the current entries under the stored wrapped VEK and write
     /// the image atomically. The wrapped VEK (and thus the KEK/password binding)
     /// is unchanged; only the content ciphertext and its nonce are refreshed.
@@ -517,10 +568,28 @@ fn seal(wrapped: &WrappedVek, vek: &[u8; VEK_LEN], entries: &[Entry]) -> Result<
     })
 }
 
+/// Whether a stored login host serves the queried domain (P10): exact host
+/// match, or both hosts share the same registrable domain (eTLD+1) under the
+/// full Public Suffix List (`psl`), so `www.example.com` matches an entry for
+/// `login.example.com` while `example.com.evil.net` never does. Hosts with no
+/// registrable domain (IP literals, single labels, bare public suffixes) only
+/// ever match exactly — merging must never widen to a whole public suffix.
+fn host_matches(entry_host: &str, query: &str) -> bool {
+    if entry_host.eq_ignore_ascii_case(query) {
+        return true;
+    }
+    let entry_host = entry_host.to_ascii_lowercase();
+    let query = query.to_ascii_lowercase();
+    match (psl::domain_str(&entry_host), psl::domain_str(&query)) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => false,
+    }
+}
+
 /// The host portion of a stored login URL: optional `scheme://`, then the
 /// authority up to the first `/`, `?` or `#`, minus any userinfo and port.
-/// Accepts bare hosts too. Deliberately minimal (no URL crate): P10 owns
-/// full origin/eTLD+1 semantics.
+/// Accepts bare hosts too. Deliberately minimal (no URL crate): eTLD+1
+/// semantics live in [`host_matches`].
 fn url_host(url: &str) -> Option<&str> {
     let rest = match url.find("://") {
         Some(pos) => &url[pos + 3..],
@@ -1298,16 +1367,92 @@ mod tests {
             core.entries_for_domain("gitlab.example.com")[0].id,
             gitlab_id
         );
-        // Exact host match: subdomains and superstrings do not match (P10
-        // owns eTLD+1 merging).
+        // eTLD+1 merging (P10): subdomains of the same registrable domain
+        // match; a superstring on a different registrable domain never does.
         assert!(core.entries_for_domain("gist.github.com")[0].id == github_id);
-        assert!(core.entries_for_domain("www.github.com").is_empty());
+        assert!(core.entries_for_domain("www.github.com")[0].id == github_id);
         assert!(
             core.entries_for_domain("github.com.evil.example")
                 .is_empty()
         );
         assert!(core.entries_for_domain("github").is_empty());
         assert!(core.entries_for_domain("").is_empty());
+    }
+
+    #[test]
+    fn domain_query_merges_subdomains_but_not_lookalikes() {
+        let mut core = unlocked_core();
+        let mut login = draft("Example", "user", "pw");
+        login.urls = vec!["https://login.example.com".to_owned()];
+        let id = core.add_entry(login).unwrap();
+
+        for query in [
+            "example.com",
+            "www.example.com",
+            "login.example.com",
+            "deep.sub.example.com",
+            "EXAMPLE.COM",
+        ] {
+            assert_eq!(core.entries_for_domain(query)[0].id, id, "{query}");
+        }
+        for query in [
+            "evil-example.com",
+            "example.com.evil.net",
+            "notexample.com",
+            "example.net",
+        ] {
+            assert!(core.entries_for_domain(query).is_empty(), "{query}");
+        }
+    }
+
+    #[test]
+    fn domain_query_respects_multi_label_public_suffixes() {
+        let mut core = unlocked_core();
+        let mut uk = draft("UK", "user", "pw");
+        uk.urls = vec!["https://foo.example.co.uk".to_owned()];
+        let uk_id = core.add_entry(uk).unwrap();
+
+        // co.uk is a public suffix: merging stops at example.co.uk, never at
+        // the whole co.uk.
+        assert_eq!(core.entries_for_domain("bar.example.co.uk")[0].id, uk_id);
+        assert_eq!(core.entries_for_domain("example.co.uk")[0].id, uk_id);
+        assert!(core.entries_for_domain("other.co.uk").is_empty());
+        assert!(core.entries_for_domain("co.uk").is_empty());
+        assert!(core.entries_for_domain("example.com").is_empty());
+    }
+
+    #[test]
+    fn domain_query_exact_only_without_registrable_domain() {
+        let mut core = unlocked_core();
+        let mut local = draft("Local", "user", "pw");
+        local.urls = vec![
+            "http://localhost:8080".to_owned(),
+            "http://192.168.1.10".to_owned(),
+        ];
+        let id = core.add_entry(local).unwrap();
+
+        assert_eq!(core.entries_for_domain("localhost")[0].id, id);
+        assert_eq!(core.entries_for_domain("192.168.1.10")[0].id, id);
+        assert!(core.entries_for_domain("192.168.1.11").is_empty());
+        assert!(core.entries_for_domain("sub.localhost").is_empty());
+    }
+
+    #[test]
+    fn host_query_is_exact_for_native_package_names() {
+        let mut core = unlocked_core();
+        let mut bank = draft("Bank", "user", "pw");
+        bank.urls = vec!["android://com.bank.app".to_owned()];
+        let id = core.add_entry(bank).unwrap();
+
+        assert_eq!(core.entries_for_host("com.bank.app")[0].id, id);
+        assert_eq!(core.entries_for_host("COM.BANK.APP")[0].id, id);
+        // A lookalike package must NOT phish the credentials via eTLD+1.
+        assert!(core.entries_for_host("com.evil.bank.app").is_empty());
+        assert!(core.entries_for_host("bank.app").is_empty());
+        assert!(core.entries_for_host("com.bank.app.other").is_empty());
+        assert!(core.entries_for_host("").is_empty());
+        // The web-domain query would merge these; the host query must not.
+        assert!(!core.entries_for_domain("com.evil.bank.app").is_empty());
     }
 
     #[test]
@@ -1318,6 +1463,92 @@ mod tests {
         assert!(!core.entries_for_domain("github.example.com").is_empty());
         core.lock();
         assert!(core.entries_for_domain("github.example.com").is_empty());
+    }
+
+    #[test]
+    fn from_image_injects_provider_bytes_without_reading_store() {
+        // Build a real image, then hand its bytes to a core whose store is a
+        // DIFFERENT (empty) file: the injected image must be used, not a read.
+        let dir = temp_dir("from-image");
+        let src_path = dir.join("src.pandex");
+        let mut src = Core::new(Box::new(FileStore::new(src_path.clone()))).unwrap();
+        src.create_vault(TEST_PASSWORD).unwrap();
+        src.add_entry(draft("GitHub", "octocat", "s3cret")).unwrap();
+        let bytes = std::fs::read(&src_path).unwrap();
+        drop(src);
+
+        let dst_path = dir.join("dst.pandex");
+        let mut core = Core::from_image(Box::new(FileStore::new(dst_path.clone())), bytes).unwrap();
+        assert!(core.has_vault());
+        assert!(core.snapshot().is_locked);
+        assert!(
+            !dst_path.exists(),
+            "from_image must not read or write the file"
+        );
+        core.unlock(TEST_PASSWORD).unwrap();
+        assert_eq!(core.snapshot().item_count, 1);
+
+        // Writes still go to the injected store (the save flow).
+        core.add_entry(draft("GitLab", "octocat", "other")).unwrap();
+        assert!(dst_path.exists());
+        let mut reopened = Core::new(Box::new(FileStore::new(dst_path))).unwrap();
+        reopened.unlock(TEST_PASSWORD).unwrap();
+        assert_eq!(reopened.snapshot().item_count, 2);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn from_image_rejects_corrupt_bytes() {
+        let core = Core::from_image(Box::new(MemoryStore::new()), b"not a vault".to_vec());
+        assert_eq!(core.err(), Some(Error::Corrupt));
+    }
+
+    #[test]
+    fn unlock_rereads_image_written_by_another_process() {
+        // Simulates the autofill process saving straight to the vault file
+        // while the main process stays locked: the next unlock must see it.
+        let dir = temp_dir("cross-process");
+        let path = dir.join("vault.pandex");
+        let mut main = Core::new(Box::new(FileStore::new(path.clone()))).unwrap();
+        main.create_vault(TEST_PASSWORD).unwrap();
+        main.add_entry(draft("GitHub", "octocat", "s3cret"))
+            .unwrap();
+        main.lock();
+
+        let mut autofill = Core::new(Box::new(FileStore::new(path.clone()))).unwrap();
+        autofill.unlock(TEST_PASSWORD).unwrap();
+        autofill
+            .add_entry(draft("GitLab", "octocat", "other"))
+            .unwrap();
+        drop(autofill);
+
+        main.unlock(TEST_PASSWORD).unwrap();
+        assert_eq!(main.snapshot().item_count, 2);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn platform_unlock_rereads_image_too() {
+        let dir = temp_dir("cross-process-platform");
+        let path = dir.join("vault.pandex");
+        let mut main = Core::new(Box::new(FileStore::new(path.clone()))).unwrap();
+        main.create_vault(TEST_PASSWORD).unwrap();
+        let vek = main.export_vek().unwrap();
+        main.lock();
+
+        let mut autofill = Core::new(Box::new(FileStore::new(path.clone()))).unwrap();
+        autofill.unlock_with_platform_key(&vek).unwrap();
+        autofill
+            .add_entry(draft("GitLab", "octocat", "other"))
+            .unwrap();
+        drop(autofill);
+
+        main.unlock_with_platform_key(&vek).unwrap();
+        assert_eq!(main.snapshot().item_count, 1);
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

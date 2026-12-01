@@ -1,25 +1,20 @@
 package com.pandex.app
 
 import android.app.Activity
-import android.hardware.biometrics.BiometricManager
 import android.hardware.biometrics.BiometricPrompt
 import android.os.Build
 import android.os.CancellationSignal
-import android.security.keystore.KeyGenParameterSpec
-import android.security.keystore.KeyProperties
-import android.provider.Settings
-import java.io.File
-import java.security.KeyStore
+import com.pandex.autofill.BiometricKey
 import java.security.SecureRandom
 import javax.crypto.Cipher
-import javax.crypto.KeyGenerator
 import javax.crypto.spec.GCMParameterSpec
 
 /**
  * P8 platform-key unlock: the host half of the biometric path. The Rust core
  * owns the VEK and all security decisions; this class only wraps a VEK copy
  * under an auth-bound Android Keystore key and hands it back after a
- * successful BiometricPrompt.
+ * successful BiometricPrompt. The Keystore/wrap/reboot mechanics live in the
+ * shared [BiometricKey] (also used by the P10 autofill process).
  *
  * Channel: the app opens `pandex://host/...` URLs (caught by MainActivity's
  * OpenUrlHandler); replies go back through NshView.openUrl as
@@ -63,26 +58,11 @@ class BiometricUnlock(
 
     // --- state -------------------------------------------------------------
 
-    private fun capable(): Boolean {
-        if (Build.VERSION.SDK_INT < 28) return false
-        if (Build.VERSION.SDK_INT >= 29) {
-            val manager = activity.getSystemService(BiometricManager::class.java) ?: return false
-            // BIOMETRIC_STRONG (Class 3) is what the auth-bound Keystore key
-            // requires; API 29 only exposes the no-arg (weak) check.
-            val authenticators =
-                if (Build.VERSION.SDK_INT >= 30) BiometricManager.Authenticators.BIOMETRIC_STRONG
-                else BiometricManager.Authenticators.BIOMETRIC_WEAK
-            return manager.canAuthenticate(authenticators) == BiometricManager.BIOMETRIC_SUCCESS
-        }
-        return activity.packageManager.hasSystemFeature(
-            android.content.pm.PackageManager.FEATURE_FINGERPRINT,
-        )
-    }
+    private fun capable(): Boolean = BiometricKey.capable(activity)
 
-    private fun enrolled(): Boolean = wrapFile().exists()
+    private fun enrolled(): Boolean = BiometricKey.enrolled(activity)
 
-    private fun bootLocked(): Boolean =
-        enrolled() && prefs().getInt(KEY_BOOT_COUNT, -1) != currentBootCount()
+    private fun bootLocked(): Boolean = BiometricKey.bootLocked(activity)
 
     private fun status(cmd: String): String {
         val available = if (capable()) 1 else 0
@@ -98,12 +78,12 @@ class BiometricUnlock(
         if (promptRunning) return
         if (!capable()) return sendError("unavailable")
         val vek = vekHex?.let { hexDecode(it) }
-        if (vek == null || vek.size != VEK_LEN) return sendError("badkey")
+        if (vek == null || vek.size != BiometricKey.VEK_LEN) return sendError("badkey")
         try {
             // Re-enrollment replaces any previous wrap and key.
-            deleteKey()
+            BiometricKey.deleteKey()
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.ENCRYPT_MODE, createKey())
+            cipher.init(Cipher.ENCRYPT_MODE, BiometricKey.createKey())
             prompt(
                 title = "Enable biometric unlock",
                 subtitle = "Confirm it's you to protect your vault key",
@@ -112,8 +92,8 @@ class BiometricUnlock(
                     try {
                         val ct = c.doFinal(vek)
                         val iv = c.iv
-                        writeWrap(iv, ct)
-                        prefs().edit().putInt(KEY_BOOT_COUNT, currentBootCount()).apply()
+                        BiometricKey.writeWrap(activity, iv, ct)
+                        BiometricKey.recordBootCount(activity)
                         send("pandex://app/biometric/enabled?token=$token")
                         send(status("biometric/status"))
                     } catch (e: Exception) {
@@ -135,11 +115,10 @@ class BiometricUnlock(
         if (!capable() || !enrolled()) return sendError("unavailable")
         if (bootLocked()) return sendError("bootlocked")
         try {
-            val wrap = readWrap()
-            if (wrap == null) return sendError("unavailable")
+            val wrap = BiometricKey.readWrap(activity) ?: return sendError("unavailable")
             val (iv, ct) = wrap
             val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, loadKey(), GCMParameterSpec(128, iv))
+            cipher.init(Cipher.DECRYPT_MODE, BiometricKey.loadKey(), GCMParameterSpec(128, iv))
             prompt(
                 title = "Unlock Pandex",
                 subtitle = "Confirm it's you to unlock your vault",
@@ -157,7 +136,7 @@ class BiometricUnlock(
         } catch (e: android.security.keystore.KeyPermanentlyInvalidatedException) {
             // Biometrics changed on the device: the wrap is gone for good;
             // the master password re-enrolls.
-            deleteWrapAndKey()
+            BiometricKey.deleteWrapAndKey(activity)
             send("pandex://app/biometric/disabled?token=$token")
             sendError("invalidated")
         } catch (e: Exception) {
@@ -166,16 +145,14 @@ class BiometricUnlock(
     }
 
     private fun disable() {
-        deleteWrapAndKey()
+        BiometricKey.deleteWrapAndKey(activity)
         send("pandex://app/biometric/disabled?token=$token")
         send(status("biometric/status"))
     }
 
     /** A master-password unlock clears the reboot lock (P8 policy). */
     private fun rearm() {
-        if (enrolled()) {
-            prefs().edit().putInt(KEY_BOOT_COUNT, currentBootCount()).apply()
-        }
+        BiometricKey.recordBootCount(activity)
         send(status("biometric/status"))
     }
 
@@ -240,85 +217,6 @@ class BiometricUnlock(
         send("pandex://app/biometric/error?token=$token&reason=$reason")
     }
 
-    // --- Keystore / wrap storage ----------------------------------------------
-
-    private fun createKey(): java.security.Key {
-        val builder = KeyGenParameterSpec.Builder(
-            KEY_ALIAS,
-            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
-        )
-            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-            .setKeySize(256)
-            .setUserAuthenticationRequired(true)
-            .setUnlockedDeviceRequired(true)
-        if (Build.VERSION.SDK_INT >= 30) {
-            builder.setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG)
-        }
-        if (Build.VERSION.SDK_INT >= 28) {
-            builder.setIsStrongBoxBacked(true)
-        }
-        val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-        try {
-            generator.init(builder.build())
-            return generator.generateKey()
-        } catch (e: android.security.keystore.StrongBoxUnavailableException) {
-            // StrongBox is preferred but not required (roadmap P8).
-            builder.setIsStrongBoxBacked(false)
-            generator.init(builder.build())
-            return generator.generateKey()
-        }
-    }
-
-    private fun loadKey(): java.security.Key {
-        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        return ks.getKey(KEY_ALIAS, null)
-            ?: throw IllegalStateException("biometric key missing")
-    }
-
-    private fun deleteKey() {
-        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-        if (ks.containsAlias(KEY_ALIAS)) ks.deleteEntry(KEY_ALIAS)
-    }
-
-    private fun wrapFile(): File = File(activity.filesDir, "biometric-vek.wrap")
-
-    /** iv[12] || AES-GCM(VEK)[48]; atomic write, app-private (0600). */
-    private fun writeWrap(iv: ByteArray, ct: ByteArray) {
-        val file = wrapFile()
-        val tmp = File(activity.filesDir, "biometric-vek.wrap.tmp")
-        tmp.outputStream().use {
-            it.write(iv)
-            it.write(ct)
-        }
-        if (!tmp.renameTo(file)) {
-            tmp.delete()
-            throw IllegalStateException("wrap rename failed")
-        }
-    }
-
-    private fun readWrap(): Pair<ByteArray, ByteArray>? {
-        val bytes = try {
-            wrapFile().readBytes()
-        } catch (e: Exception) {
-            return null
-        }
-        if (bytes.size != IV_LEN + VEK_LEN + TAG_LEN) return null
-        return bytes.copyOfRange(0, IV_LEN) to bytes.copyOfRange(IV_LEN, bytes.size)
-    }
-
-    private fun deleteWrapAndKey() {
-        wrapFile().delete()
-        deleteKey()
-        prefs().edit().remove(KEY_BOOT_COUNT).apply()
-    }
-
-    private fun prefs() =
-        activity.getSharedPreferences("pandex_biometric", Activity.MODE_PRIVATE)
-
-    private fun currentBootCount(): Int =
-        Settings.Global.getInt(activity.contentResolver, Settings.Global.BOOT_COUNT, 0)
-
     // --- helpers ---------------------------------------------------------------
 
     private fun param(query: String, key: String): String? =
@@ -349,10 +247,5 @@ class BiometricUnlock(
 
     companion object {
         private const val TAG = "PandexBiometric"
-        private const val KEY_ALIAS = "pandex-biometric-vek"
-        private const val KEY_BOOT_COUNT = "boot_count"
-        private const val VEK_LEN = 32
-        private const val IV_LEN = 12
-        private const val TAG_LEN = 16
     }
 }

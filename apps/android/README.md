@@ -9,9 +9,14 @@
 
 - `:nsh` — NSH Android runtime 的 Java 侧，编译自 crate 源码（见下）。
 - `:app` — Kotlin 宿主 Activity + Rust 应用产物（`jniLibs/`、`assets/nsh/`）。
-- `:autofill` — 仅由 `:app` 的 debug 变体引入；Kotlin 测试服务在 `:autofill` 独立进程运行。
-  只为 `Pandex M0 Test Login` 返回虚构凭据，不提供保存、不连接密码库。
+- `:autofill` — P10 起由 `:app` 的 **debug 与 release** 变体共同引入（`implementation`）。
+  真实 `PandexAutofillService` 在 `:autofill` 独立进程运行，经 UniFFI 门面连接密码库：
+  主进程 `VaultProvider`（`exported=false`，授权门控）交出加密库镜像，本进程经
+  `BiometricKey`（共享 P8 Keystore 包裹）生物识别/主密码解锁后按域名填充、保存直写。
+  `UnlockActivity`（`FLAG_SECURE`）承载解锁 UI；`VaultSession` 进程级单例 30s 自动锁。
+  M0 的 `SpikeLoginActivity` 测试登录页仅留 **debug** 变体作真机 E2E 夹具。
   P9 起承载 UniFFI Kotlin 绑定与 `libpandex_ffi.so`（见下节）。
+  信任边界定稿见 [../../docs/threat-model.md](../../docs/threat-model.md)「Android Autofill」。
 
 ## Provenance（版本锁定 0.6.1，升级单独评审）
 

@@ -1,4 +1,4 @@
-# 威胁模型与密钥策略（P5 定稿，P7 增补超时/后台锁定，P8 增补平台硬件密钥）
+# 威胁模型与密钥策略（P5 定稿，P7 超时/后台锁定，P8 平台硬件密钥，P10 Autofill 信任边界）
 
 本文定稿威胁模型、KDF 参数、密钥层级、锁定与敏感内存清零策略，关闭
 [architecture.md](architecture.md) 待定事项中的威胁模型/密钥相关条目。
@@ -160,6 +160,46 @@ core 不为安全决策读系统时钟（条目元数据时间戳除外），hea
 
 Windows Hello（P8 剩余项，待办）：验证后取 DPAPI 保护的 VEK；无 Hello 设备
 回退纯主密码。CI 不可测，列为手测项。
+
+## Android Autofill 信任边界（P10 定稿）
+
+真实 `AutofillService`（`:autofill` 独立进程，加载 `libpandex_ffi.so`，不加载 NSH
+UI 引擎）替换 M0 spike。进程边界即信任边界，主密码 / KEK 永不出主进程。
+
+**读路径（授权门控）**：主进程 `VaultProvider`（`exported=false`，authority
+`<applicationId>.vault`，运行于主进程）只在用户授权开关开启时交出**加密的**库镜像
+（PANDEX v1 密文）与库文件路径；撤销授权后下一次 `call` 即返回 `authorized=false`，
+服务立即停止填充。autofill 进程经 `PandexVault.fromImage(path, image)` 注入密文镜像
+（**不自行直读库文件**），读路径完全受主进程门控。密文无 VEK 无用。
+
+**VEK 获取（不跨进程）**：autofill 进程在本进程内用 P8 的共享 `BiometricKey`
+（同一 Keystore 别名 `pandex-biometric-vek`、同一 `filesDir/biometric-vek.wrap`、
+同一 BOOT_COUNT 重启策略）经 `BiometricPrompt` 解包裹 VEK，注入
+`unlock_with_platform_key`；无生物识别/重启后回退主密码（`UnlockActivity`，
+`FLAG_SECURE`）。VEK 由本进程独立从 Keystore 取得，**不经 IPC 跨进程**；门面仍不
+暴露 `export_vek`。
+
+**域名匹配（core 决策）**：web 表单用页面 `webDomain` 走 `entries_for_domain`
+（精确 host ∨ 同 eTLD+1，`psl` 完整 Public Suffix List）；原生 App 用包名走
+`entries_for_host`（**仅精确匹配**）——包名不是 web 域名，若也做 eTLD+1 归并，
+lookalike 包名（`com.evil.bank.app`）会与真实包名（`com.bank.app`）归并到同一
+注册域而骗取凭据，故原生匹配刻意不归并。锁定态/空查询返回空；列表只给 summary，
+单条凭据按需 `entry(id)` 披露后才进填充数据集。
+
+**保存路径（直写 + 重读）**：`onSaveRequest` 经会话门面 `add_entry` 原子直写库文件
+（autofill 进程已持有 VEK，单次认证）；主进程 core 在每次解锁前 `refresh_image`
+从存储重读密文镜像，下次解锁即见新条目。已知限制：分屏等主进程保持解锁态时若与
+autofill 直写并发，文件级 last-write-wins 可能覆盖（概率极低，记录在案）。
+
+**会话生命周期**：`VaultSession` 是 autofill 进程级单例，独立于 `AutofillService`
+实例（系统在认证往返间会解绑/重建服务，甚至回收进程；`UnlockActivity` 启动时自行
+经 provider 准备会话）。解锁后 30s 空闲自动 `lock()`（清零 VEK 与条目），不依赖
+服务生命周期。认证响应只解锁、不带 SaveInfo（避免未披露即误弹保存）。
+
+**已接受的限制**：VEK 以 `ByteArray` 在 Kotlin↔Rust 间传递（仅本进程内），用后
+core 清零；JVM 侧 `ByteArray` 用后填零。系统 autofill 弹窗/IME 中介层不显示库内容；
+`UnlockActivity` 窗口 `FLAG_SECURE`。授权开关与生物识别通道各自每进程随机 token
+防外部 ACTION_VIEW 注入。
 
 ## 信任边界
 

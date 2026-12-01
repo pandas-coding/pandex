@@ -63,5 +63,7 @@ kotlin {
 
 dependencies {
     implementation project(":nsh")
-    debugImplementation project(":autofill")
+    // P10: the real autofill service ships in release too (the M0 spike was
+    // debug-only). :autofill carries the UniFFI bindings + libpandex_ffi.so.
+    implementation project(":autofill")
 }

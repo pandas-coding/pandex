@@ -739,6 +739,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_pandex_ffi_checksum_method_pandexvault_entries_for_domain(
     ): Int
+    external fun uniffi_pandex_ffi_checksum_method_pandexvault_entries_for_host(
+    ): Int
     external fun uniffi_pandex_ffi_checksum_method_pandexvault_entry(
     ): Int
     external fun uniffi_pandex_ffi_checksum_method_pandexvault_lock(
@@ -746,6 +748,10 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_pandex_ffi_checksum_method_pandexvault_snapshot(
     ): Int
     external fun uniffi_pandex_ffi_checksum_method_pandexvault_unlock(
+    ): Int
+    external fun uniffi_pandex_ffi_checksum_method_pandexvault_unlock_with_platform_key(
+    ): Int
+    external fun uniffi_pandex_ffi_checksum_constructor_pandexvault_from_image(
     ): Int
     external fun uniffi_pandex_ffi_checksum_constructor_pandexvault_new(
     ): Int
@@ -774,6 +780,8 @@ internal object UniffiLib {
     ): Long
     external fun uniffi_pandex_ffi_fn_free_pandexvault(`handle`: Long,uniffi_out_err: Pointer, 
     ): Unit
+    external fun uniffi_pandex_ffi_fn_constructor_pandexvault_from_image(`vaultPath`: RustBuffer.ByValue,`image`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Long
     external fun uniffi_pandex_ffi_fn_constructor_pandexvault_new(`vaultPath`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
     external fun uniffi_pandex_ffi_fn_method_pandexvault_add_entry(`ptr`: Long,`draft`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
@@ -782,6 +790,8 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_pandex_ffi_fn_method_pandexvault_entries_for_domain(`ptr`: Long,`domain`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
+    external fun uniffi_pandex_ffi_fn_method_pandexvault_entries_for_host(`ptr`: Long,`host`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): RustBuffer.ByValue
     external fun uniffi_pandex_ffi_fn_method_pandexvault_entry(`ptr`: Long,`id`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_pandex_ffi_fn_method_pandexvault_lock(`ptr`: Long,uniffi_out_err: Pointer, 
@@ -789,6 +799,8 @@ internal object UniffiLib {
     external fun uniffi_pandex_ffi_fn_method_pandexvault_snapshot(`ptr`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun uniffi_pandex_ffi_fn_method_pandexvault_unlock(`ptr`: Long,`password`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_pandex_ffi_fn_method_pandexvault_unlock_with_platform_key(`ptr`: Long,`vek`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
     external fun ffi_pandex_ffi_rustbuffer_alloc(`size`: Long,uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
@@ -915,7 +927,10 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_pandex_ffi_checksum_method_pandexvault_create_vault() and 0xFFFF) != 29192) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_pandex_ffi_checksum_method_pandexvault_entries_for_domain() and 0xFFFF) != 65120) {
+    if ((lib.uniffi_pandex_ffi_checksum_method_pandexvault_entries_for_domain() and 0xFFFF) != 20967) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_pandex_ffi_checksum_method_pandexvault_entries_for_host() and 0xFFFF) != 56278) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_pandex_ffi_checksum_method_pandexvault_entry() and 0xFFFF) != 22031) {
@@ -928,6 +943,12 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_pandex_ffi_checksum_method_pandexvault_unlock() and 0xFFFF) != 23116) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_pandex_ffi_checksum_method_pandexvault_unlock_with_platform_key() and 0xFFFF) != 30070) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_pandex_ffi_checksum_constructor_pandexvault_from_image() and 0xFFFF) != 65307) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_pandex_ffi_checksum_constructor_pandexvault_new() and 0xFFFF) != 43353) {
@@ -1166,6 +1187,25 @@ public object FfiConverterString: FfiConverter<String, RustBuffer.ByValue> {
     }
 }
 
+/**
+ * @suppress
+ */
+public object FfiConverterByteArray: FfiConverterRustBuffer<ByteArray> {
+    override fun read(buf: ByteBuffer): ByteArray {
+        val len = buf.getInt()
+        val byteArr = ByteArray(len)
+        buf.get(byteArr)
+        return byteArr
+    }
+    override fun allocationSize(value: ByteArray): ULong {
+        return 4UL + value.size.toULong()
+    }
+    override fun write(value: ByteArray, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        buf.put(value)
+    }
+}
+
 
 // This template implements a class for working with a Rust struct via a handle
 // to the live Rust struct on the other side of the FFI.
@@ -1281,10 +1321,18 @@ public interface PandexVaultInterface {
     fun `createVault`(`password`: kotlin.String)
     
     /**
-     * Summaries of entries matching `domain` (exact host match; eTLD+1
-     * merging is P10). Empty while locked or when nothing matches.
+     * Summaries of entries matching a **web domain** `domain`: exact host
+     * match or the same registrable domain (eTLD+1, full Public Suffix List).
+     * Empty while locked or when nothing matches.
      */
     fun `entriesForDomain`(`domain`: kotlin.String): List<EntrySummaryRecord>
+    
+    /**
+     * Summaries of entries matching a **native app package name** `host` by
+     * exact host match only (no eTLD+1 merging, which would let lookalike
+     * packages phish credentials). Empty while locked or when nothing matches.
+     */
+    fun `entriesForHost`(`host`: kotlin.String): List<EntrySummaryRecord>
     
     /**
      * On-demand disclosure of one full entry, including its password.
@@ -1299,6 +1347,15 @@ public interface PandexVaultInterface {
     fun `snapshot`(): VaultSnapshot
     
     fun `unlock`(`password`: kotlin.String)
+    
+    /**
+     * Unlock with a VEK this process unwrapped from its platform-key wrap
+     * after a successful biometric (P8/P10). The VEK is obtained locally from
+     * the Keystore — it never crosses a process boundary — and is zeroized
+     * here once the core has consumed it. The content AEAD tag still gates
+     * the unlock. `export_vek` is deliberately not exposed.
+     */
+    fun `unlockWithPlatformKey`(`vek`: kotlin.ByteArray)
     
     companion object
 }
@@ -1469,8 +1526,9 @@ open class PandexVault: Disposable, AutoCloseable, PandexVaultInterface
 
     
     /**
-     * Summaries of entries matching `domain` (exact host match; eTLD+1
-     * merging is P10). Empty while locked or when nothing matches.
+     * Summaries of entries matching a **web domain** `domain`: exact host
+     * match or the same registrable domain (eTLD+1, full Public Suffix List).
+     * Empty while locked or when nothing matches.
      */override fun `entriesForDomain`(`domain`: kotlin.String): List<EntrySummaryRecord> {
             return FfiConverterSequenceTypeEntrySummaryRecord.lift(
     callWithHandle {
@@ -1479,6 +1537,25 @@ open class PandexVault: Disposable, AutoCloseable, PandexVaultInterface
         it,
         
         FfiConverterString.lower(`domain`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Summaries of entries matching a **native app package name** `host` by
+     * exact host match only (no eTLD+1 merging, which would let lookalike
+     * packages phish credentials). Empty while locked or when nothing matches.
+     */override fun `entriesForHost`(`host`: kotlin.String): List<EntrySummaryRecord> {
+            return FfiConverterSequenceTypeEntrySummaryRecord.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_pandex_ffi_fn_method_pandexvault_entries_for_host(
+        it,
+        
+        FfiConverterString.lower(`host`),_status)
 }
     }
     )
@@ -1546,16 +1623,55 @@ open class PandexVault: Disposable, AutoCloseable, PandexVaultInterface
     
 
     
-
-    
-
-
-    
-    
     /**
-     * @suppress
+     * Unlock with a VEK this process unwrapped from its platform-key wrap
+     * after a successful biometric (P8/P10). The VEK is obtained locally from
+     * the Keystore — it never crosses a process boundary — and is zeroized
+     * here once the core has consumed it. The content AEAD tag still gates
+     * the unlock. `export_vek` is deliberately not exposed.
      */
-    companion object
+    @Throws(PandexException::class)override fun `unlockWithPlatformKey`(`vek`: kotlin.ByteArray)
+        = 
+    callWithHandle {
+    uniffiRustCallWithError(PandexException) { _status ->
+    UniffiLib.uniffi_pandex_ffi_fn_method_pandexvault_unlock_with_platform_key(
+        it,
+        
+        FfiConverterByteArray.lower(`vek`),_status)
+}
+    }
+    
+    
+
+    
+
+    
+
+
+    
+    companion object {
+        
+    /**
+     * A locked vault whose encrypted image is injected directly (P10
+     * autofill): the bytes come from the main process ContentProvider — the
+     * authorization gate — so this process never reads the vault file on its
+     * own. `vault_path` still backs later writes (the save flow).
+     */
+    @Throws(PandexException::class) fun `fromImage`(`vaultPath`: kotlin.String, `image`: kotlin.ByteArray): PandexVault {
+            return FfiConverterTypePandexVault.lift(
+    uniffiRustCallWithError(PandexException) { _status ->
+    UniffiLib.uniffi_pandex_ffi_fn_constructor_pandexvault_from_image(
+    
+        
+        FfiConverterString.lower(`vaultPath`),
+        FfiConverterByteArray.lower(`image`),_status)
+}
+    )
+    }
+    
+
+        
+    }
     
 }
 

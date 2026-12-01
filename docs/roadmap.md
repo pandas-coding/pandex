@@ -403,6 +403,60 @@ release 签名（顺带关闭 M1 遗留的 keystore 事项）。
 **验收**：真机端到端（第三方 App/浏览器表单填充、保存新凭据、独立进程 PID 核对）；
 `test_m0_autofill_apk.py` 升级为真实服务的 APK 结构测试；release 签名包构建；构建链回归。
 
+### P10 验收记录（2026-12-01）
+
+实现：
+
+- core：`entries_for_domain` 升级为精确 host ∨ 同 eTLD+1（`psl` 2.1 完整 Public
+  Suffix List，编译期生成、`#![forbid(unsafe_code)]`）；新增 `entries_for_host`
+  （原生包名**仅精确匹配**，防 lookalike 包名借 eTLD+1 归并钓鱼）；`Core::from_image`
+  （注入密文镜像、不读文件，供 autofill 经 provider 取像）；解锁路径 `refresh_image`
+  重读存储（主进程下次解锁见 autofill 直写的新条目）。
+- 门面：`from_image`/`unlock_with_platform_key`/`entries_for_host`（`export_vek`
+  仍不暴露）；Kotlin 绑定重生成。
+- Android：真实 `PandexAutofillService`（解析 AssistStructure webDomain/包名 →
+  门面查询 → 数据集 + SaveInfo；锁定态 `setAuthentication` → `UnlockActivity`）；
+  主进程 `VaultProvider`（`exported=false`、authority `${applicationId}.vault`、
+  授权开关门控，撤销即失效）；`VaultSession` 进程级单例（独立于服务实例、30s 自动锁、
+  `prepareFromProvider` 供服务与 Activity 共用）；`UnlockActivity`（`FLAG_SECURE`、
+  生物识别/主密码兜底、已解锁即返回 OK）；共享 `BiometricKey`（P8 `BiometricUnlock`
+  委托复用，单一密钥规格）；`:app` 薄壳 Autofill 授权开关（`AutofillGate` 宿主通道）
+  + 条目 URL 字段。spike 服务移除，`SpikeLoginActivity` 仅留 debug；`:autofill` 改
+  `implementation`（release 携带真实服务 + 双 .so）。
+- threat-model 增「Android Autofill 信任边界（P10 定稿）」。
+
+验证：
+
+- 本地基线（WSL）：`cargo fmt --check` ✓、`cargo clippy --workspace --all-targets
+  --locked -D warnings` ✓、`cargo test --workspace --locked` ✓（core 68：新增
+  eTLD+1 归并/多级后缀/lookalike 拒绝/原生精确/from_image/跨进程重读 8 向量；
+  ffi 8：from_image+平台解锁+保存、坏 VEK 拒绝、包名精确）；`nsh test` ✓ 14 用例
+  （新增 autofill 开关宿主通道往返 + token 防注入；URL 字段编辑回填）。
+- Android 构建链（WSL 本地）：`nsh package` ✓ → 刷新 jniLibs/assets ✓ →
+  `cargo ndk` libpandex_ffi.so ✓ → `gradle :app:assembleDebug :app:assembleRelease
+  :autofill:lintDebug :autofill:assembleDebugAndroidTest` ✓（lint 零错误，2 条既有
+  androidx.test 版本提示）→ `test_m0_autofill_apk.py` ✓ 2/2（真实服务+UnlockActivity+
+  VaultProvider 双变体、双 .so、spike 仅 debug）。release 签名包 45,168,386 B
+  （libnsh 41.8MB + libpandex_ffi 2.08MB〔含 PSL，P9 为 936KB〕+ libjnidispatch 176KB）。
+- instrumented（真机 BVL-AN16）：`PandexFfiSmokeTest` + `PandexAutofillFacadeTest`
+  ✓ 3/3——fromImage 锁定态信任边界、web eTLD+1 归并、原生包名精确（lookalike 拒绝）、
+  保存直写 + 主进程重开见新条目、磁盘仅密文。
+- 真机 live 服务流程（debug，adb）：设 Pandex 为系统 autofill 服务（用户授权）→
+  spike 登录页聚焦字段 → 服务返回锁定态认证项「Unlock Pandex…」✓ → `UnlockActivity`
+  主密码解锁 `unlock OK` ✓ → **独立进程核对**：主进程 `com.pandex.app` 与
+  `com.pandex.app:autofill` PID 分离 ✓ → 30s 空闲会话自动锁 ✓ → provider 路径
+  `filesDir/nsh/com.pandex.app/vault.pandex` 与镜像字节一致 ✓。
+
+**待手测项（设备中介层）**：本机 Honor IME「智能填写」中介 autofill，认证解锁后
+框架/IME 未在 adb 自动化下完成「再填充→数据集填入字段」的往返（服务侧返回数据集的
+逻辑已由 instrumented 测试证明）；保存流程的真机触发 likewise。列为手测：用户自然
+交互 IME 或在 Chrome（标准 autofill 下拉，绕过 IME 中介）验证第三方表单填充、保存
+新凭据、生物识别解锁往返。
+
+**结论**：P10 代码、自动化测试、构建链回归、真机服务流程（认证/解锁/独立 PID/
+自动锁/授权门控）验收通过；真机端到端**可视化填充与保存**待上述手测确认后关闭。
+下一步 = 手测确认 P10 → P11（P8 剩余 Windows Hello 可并行补）。
+
 ## P11 浏览器扩展 + Native Messaging（Windows 优先）
 
 **范围**：`extensions/browser/`（WebExtension，TS/React，首发 Chromium + Firefox）；
@@ -450,7 +504,7 @@ Windows CI 打包链含宿主注册产物；构建链回归。
 - [x] P7 超时自动锁定（含会话加固与 Proton Pass 风格应用图标）
 - [ ] P8 生物识别 + 平台密钥管理（Android ✓ 2026-12-01；Windows Hello 待办）
 - [x] P9 UniFFI 门面（2026-12-01）
-- [ ] P10 Android Autofill 真实接入
+- [ ] P10 Android Autofill 真实接入（代码/自动化/构建链/真机服务流程 ✓ 2026-12-01；真机可视化填充与保存待手测）
 - [ ] P11 浏览器扩展 + Native Messaging
 - [ ] P12 同步
 

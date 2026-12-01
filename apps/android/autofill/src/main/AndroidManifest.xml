@@ -1,10 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" />
+
     <application>
         <service
-            android:name="com.pandex.autofill.SpikeAutofillService"
+            android:name="com.pandex.autofill.PandexAutofillService"
             android:exported="true"
-            android:label="@string/pandex_spike_service"
+            android:label="@string/pandex_autofill_service"
             android:permission="android.permission.BIND_AUTOFILL_SERVICE"
             android:process=":autofill">
             <intent-filter>
@@ -12,17 +14,25 @@
             </intent-filter>
             <meta-data
                 android:name="android.autofill"
-                android:resource="@xml/pandex_spike_autofill" />
+                android:resource="@xml/pandex_autofill" />
         </service>
 
         <activity
-            android:name="com.pandex.autofill.SpikeLoginActivity"
-            android:exported="true"
-            android:label="@string/pandex_spike_login">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
-        </activity>
+            android:name="com.pandex.autofill.UnlockActivity"
+            android:exported="false"
+            android:process=":autofill"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:excludeFromRecents="true"
+            android:taskAffinity=""
+            android:launchMode="singleTop"
+            android:configChanges="orientation|screenSize|keyboardHidden" />
+
+        <!-- The main-process authorization gate (P10): runs in the app's main
+             process, exported=false so only this app's processes can call it. -->
+        <provider
+            android:name="com.pandex.autofill.VaultProvider"
+            android:authorities="${applicationId}.vault"
+            android:exported="false"
+            android:process="${applicationId}" />
     </application>
 </manifest>
