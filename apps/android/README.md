@@ -11,6 +11,7 @@
 - `:app` — Kotlin 宿主 Activity + Rust 应用产物（`jniLibs/`、`assets/nsh/`）。
 - `:autofill` — 仅由 `:app` 的 debug 变体引入；Kotlin 测试服务在 `:autofill` 独立进程运行。
   只为 `Pandex M0 Test Login` 返回虚构凭据，不提供保存、不连接密码库。
+  P9 起承载 UniFFI Kotlin 绑定与 `libpandex_ffi.so`（见下节）。
 
 ## Provenance（版本锁定 0.6.1，升级单独评审）
 
@@ -37,6 +38,38 @@ cp -r /tmp/pandex-apk/assets/nsh    apps/android/app/src/main/assets/
 `nsh run` 的 dev 构建，勿混用（曾因此复制到过期产物）。
 
 NSH 升级时同步重新 vendored `java/` 源码（crate 版本与 nsh CLI 一致）。
+
+## UniFFI 门面（P9）
+
+`crates/pandex-ffi` 是 core 的 UniFFI 门面（core 保持 `#![forbid(unsafe_code)]`，
+生成的 scaffolding 全在门面 crate），交叉编译为独立 `libpandex_ffi.so`，由
+`:autofill` 模块经 JNA 加载——与 NSH 的 `libnsh.so` 分离，autofill 进程不加载
+UI 引擎。首批 API：创建/解锁/锁定、能力快照、按域名查询 summary、单条凭据
+按需披露（+ `add_entry`）；`export_vek` 不暴露（VEK 永不跨进程边界）。
+
+- **Kotlin 绑定**（入库，`autofill/src/main/kotlin/com/pandex/ffi/pandex_ffi.kt`）：
+  uniffi 0.33 proc-macro + library 模式生成，包名 `com.pandex.ffi`
+  （`crates/pandex-ffi/uniffi.toml`）。core/门面 API 变更后重新生成：
+
+  ```sh
+  cargo build -p pandex-ffi                            # 仓库根目录，host cdylib
+  cargo run -p pandex-ffi --features bindgen --bin uniffi-bindgen -- \
+      generate --library target/debug/libpandex_ffi.so --language kotlin \
+      --out-dir apps/android/autofill/src/main/kotlin
+  ```
+
+  无 ktlint 时有一条 auto-format 警告，不影响生成结果。
+- **.so 产物**（不入库，gitignore；新克隆后先刷新再构建）：
+
+  ```sh
+  cargo ndk -t arm64-v8a -o apps/android/autofill/src/main/jniLibs \
+      build --release -p pandex-ffi                    # 需 cargo-ndk + NDK 环境
+  ```
+
+- **instrumented 冒烟**（真机/模拟器）：`gradle :autofill:connectedDebugAndroidTest`
+  ——`:autofill` 测试进程内加载 .so 走创建→添加→域名查询→披露→锁定/解锁全往返。
+  androidx.test 仅在 androidTest 配置（`android.useAndroidX=true`），
+  `:app` 运行时保持零 androidx。
 
 ## 构建 / 安装
 

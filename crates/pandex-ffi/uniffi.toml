@@ -1,0 +1,7 @@
+[bindings.kotlin]
+package_name = "com.pandex.ffi"
+cdylib_name = "pandex_ffi"
+# minSdk 26: Cleaner only on API 34+ (JNA cleaner below), and no
+# Reference.reachabilityFence (API 28+) — volatile workaround instead.
+android = true
+java_8_compatible = true

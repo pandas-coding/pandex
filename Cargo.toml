@@ -5,7 +5,7 @@ edition = "2024"
 publish = false
 
 [workspace]
-members = ["crates/pandex-core"]
+members = ["crates/pandex-core", "crates/pandex-ffi"]
 
 [dependencies]
 nsh-core = "0.6.1"

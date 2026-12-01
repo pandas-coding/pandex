@@ -376,6 +376,32 @@ impl Core {
         }
     }
 
+    /// The domain-filtered list projection for the autofill/extension trust
+    /// boundary (P9): summaries of entries with at least one URL whose host
+    /// equals `domain` (case-insensitive exact match; eTLD+1 merging is P10).
+    /// An empty domain matches nothing; while locked the result is empty,
+    /// exactly as [`Core::entries`]. Never carries passwords.
+    pub fn entries_for_domain(&self, domain: &str) -> Vec<EntrySummary> {
+        if domain.is_empty() {
+            return Vec::new();
+        }
+        let domain = domain.to_ascii_lowercase();
+        match &self.unlocked {
+            None => Vec::new(),
+            Some(unlocked) => unlocked
+                .entries
+                .iter()
+                .filter(|e| {
+                    e.urls
+                        .iter()
+                        .filter_map(|u| url_host(u))
+                        .any(|h| h.eq_ignore_ascii_case(&domain))
+                })
+                .map(Entry::summary)
+                .collect(),
+        }
+    }
+
     /// On-demand disclosure of a single full entry (including its password).
     /// Requires the core to be unlocked; the list API never reveals this.
     pub fn entry(&self, id: &str) -> Result<Entry, Error> {
@@ -489,6 +515,25 @@ fn seal(wrapped: &WrappedVek, vek: &[u8; VEK_LEN], entries: &[Entry]) -> Result<
         content_nonce: content_nonce.to_vec(),
         content_ciphertext: ciphertext,
     })
+}
+
+/// The host portion of a stored login URL: optional `scheme://`, then the
+/// authority up to the first `/`, `?` or `#`, minus any userinfo and port.
+/// Accepts bare hosts too. Deliberately minimal (no URL crate): P10 owns
+/// full origin/eTLD+1 semantics.
+fn url_host(url: &str) -> Option<&str> {
+    let rest = match url.find("://") {
+        Some(pos) => &url[pos + 3..],
+        None => url,
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = match authority.rsplit_once('@') {
+        Some((_, host)) => host,
+        None => authority,
+    };
+    // Strip the port; IPv6 literals are not expected in login URLs.
+    let host = host.split(':').next().unwrap_or_default();
+    if host.is_empty() { None } else { Some(host) }
 }
 
 /// A random 128-bit hex identifier.
@@ -1225,6 +1270,67 @@ mod tests {
         assert!(reopened.snapshot().is_locked);
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn domain_query_filters_summaries_by_host() {
+        let mut core = unlocked_core();
+        let mut github = draft("GitHub", "octocat", "s3cret");
+        github.urls = vec![
+            "https://github.com/login".to_owned(),
+            "https://gist.github.com".to_owned(),
+        ];
+        let github_id = core.add_entry(github).unwrap();
+        let gitlab_id = core.add_entry(draft("GitLab", "octocat", "other")).unwrap();
+
+        let matches = core.entries_for_domain("github.com");
+        assert_eq!(
+            matches,
+            vec![EntrySummary {
+                id: github_id.clone(),
+                title: "GitHub".to_owned(),
+                username: "octocat".to_owned(),
+            }]
+        );
+        // Case-insensitive; a different host matches its own entry only.
+        assert_eq!(core.entries_for_domain("GITHUB.COM"), matches);
+        assert_eq!(
+            core.entries_for_domain("gitlab.example.com")[0].id,
+            gitlab_id
+        );
+        // Exact host match: subdomains and superstrings do not match (P10
+        // owns eTLD+1 merging).
+        assert!(core.entries_for_domain("gist.github.com")[0].id == github_id);
+        assert!(core.entries_for_domain("www.github.com").is_empty());
+        assert!(
+            core.entries_for_domain("github.com.evil.example")
+                .is_empty()
+        );
+        assert!(core.entries_for_domain("github").is_empty());
+        assert!(core.entries_for_domain("").is_empty());
+    }
+
+    #[test]
+    fn domain_query_is_empty_while_locked() {
+        let mut core = unlocked_core();
+        core.add_entry(draft("GitHub", "octocat", "s3cret"))
+            .unwrap();
+        assert!(!core.entries_for_domain("github.example.com").is_empty());
+        core.lock();
+        assert!(core.entries_for_domain("github.example.com").is_empty());
+    }
+
+    #[test]
+    fn url_host_extraction() {
+        use super::url_host;
+        assert_eq!(url_host("https://github.com/login"), Some("github.com"));
+        assert_eq!(url_host("https://github.com:443/login"), Some("github.com"));
+        assert_eq!(url_host("http://user@github.com"), Some("github.com"));
+        assert_eq!(url_host("https://github.com?x=1"), Some("github.com"));
+        assert_eq!(url_host("https://github.com#frag"), Some("github.com"));
+        assert_eq!(url_host("github.com"), Some("github.com"));
+        assert_eq!(url_host("https://"), None);
+        assert_eq!(url_host(""), None);
     }
 
     #[test]

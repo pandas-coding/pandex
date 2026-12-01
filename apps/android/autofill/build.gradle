@@ -9,6 +9,7 @@ android {
 
     defaultConfig {
         minSdk 26
+        testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
 
     compileOptions {
@@ -19,4 +20,12 @@ android {
 
 kotlin {
     jvmToolchain(17)
+}
+
+dependencies {
+    // UniFFI Kotlin bindings (com.pandex.ffi) load libpandex_ffi.so via JNA.
+    implementation "net.java.dev.jna:jna:5.17.0@aar"
+
+    androidTestImplementation "androidx.test.ext:junit:1.2.1"
+    androidTestImplementation "androidx.test:runner:1.6.2"
 }

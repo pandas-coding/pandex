@@ -5,3 +5,5 @@ local.properties
 # 可复现构建产物（nsh package 解包，见 README「刷新产物」），不入库
 app/src/main/jniLibs/
 app/src/main/assets/nsh/
+# UniFFI 门面 .so（cargo ndk 产物，见 README「UniFFI 门面」），不入库
+autofill/src/main/jniLibs/
