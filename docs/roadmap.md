@@ -331,6 +331,61 @@ Kotlin 绑定生成与 Android 构建链接入。
 **验收**：Kotlin 侧 instrumented 冒烟（`:autofill` 进程内加载 .so、调用门面、返回演示数据）；
 `cargo test` 门面与 core 行为一致性测试；构建链回归（双 .so 共存、包体记录）。
 
+### P9 验收记录（2026-12-01）
+
+实现（提交 `7f0c355`）：
+
+- 新 crate `crates/pandex-ffi`：uniffi **0.33.0** proc-macro 门面，`PandexVault`
+  Object 持 `Mutex<Core>`（FileStore 路径由调用方注入）。首批 API：创建/解锁/
+  锁定、能力快照、按域名查询 summary、单条凭据按需披露，另含 `add_entry`
+  （冒烟演示数据 + P10 保存流程复用）。**不暴露 `export_vek`**（VEK 永不跨
+  进程边界）；错误 flat enum 与 core `Error` 一一映射；密码参数 `Zeroizing`
+  包裹。core 保持 `#![forbid(unsafe_code)]`，scaffolding 全在门面 crate。
+- core 增 `entries_for_domain(domain)`：精确 host 匹配（大小写不敏感，
+  去 scheme/userinfo/端口），锁定态/空域名返回空；eTLD+1 归并留 P10。
+- Kotlin 绑定：library 模式 bindgen（`--features bindgen` 特性门控，
+  Android 交叉构建不背 bindgen 机器），包名 `com.pandex.ffi`（uniffi.toml）。
+  **minSdk 26 兼容**：`android=true`（JNA cleaner，不用 API 33
+  `java.lang.ref.Cleaner`）+ `java_8_compatible=true`（volatile 替代
+  API 28 `reachabilityFence`），lint 干净。绑定源码入库；
+  `libpandex_ffi.so` 不入库（M0 产物刷新模式），步骤写入
+  [apps/android/README.md](../apps/android/README.md)「UniFFI 门面」。
+- `:autofill`：JNA 5.17.0@aar（绑定运行时）+ androidx.test（仅 androidTest）；
+  `android.useAndroidX=true` 仅为测试配置，`:app` 运行时保持零 androidx。
+  instrumented 冒烟 `PandexFfiSmokeTest`：创建→添加→域名查询→披露→锁定/
+  错误密码拒绝/解锁恢复 + 磁盘密文检查（PANDEX magic、无明文泄漏）。
+  注意 uniffi 把 u64 映射为 `kotlin.ULong`（断言用 `1uL`）。
+- 工具链：cargo-ndk 4.1.2 安装（mise cargo bin）；
+  `cargo ndk -t arm64-v8a -o apps/android/autofill/src/main/jniLibs build
+  --release -p pandex-ffi`。
+
+验证：
+
+- 本地基线（WSL）：`cargo fmt --check` ✓、`cargo clippy --workspace --all-targets
+  --locked -D warnings` ✓、`cargo test --workspace --locked` ✓（core 60 passed：
+  新增 3 个域名查询/url_host 测试；ffi 5 passed：错误映射、门面↔core 行为
+  一致性、跨重开持久化、锁定态命令拒绝）；`nsh test` ✓ 12 用例（UI 无改动）。
+- Android 构建链（WSL 本地）：`nsh package --target android --abi arm64-v8a` ✓
+  （libnsh.so 1m53s）→ 刷新 jniLibs/assets ✓ → `gradle :app:assembleDebug
+  :app:assembleRelease :autofill:lintDebug :autofill:assembleDebugAndroidTest`
+  ✓ → `test_m0_autofill_apk.py` ✓ 2/2。**双 .so 共存包体**：debug APK
+  84,828,658 B（libnsh.so 41,814,112 + libpandex_ffi.so 936,384 +
+  libjnidispatch.so 176,520）；release APK 42,748,903 B 仅 libnsh
+  （`:autofill` 仅 debug 引入，符合信任边界设计）。
+- Android 真机（BVL-AN16，WiFi adb，新地址 192.168.3.23:34167）：
+  `:autofill:connectedDebugAndroidTest` ✓ 1/1——测试进程内加载
+  libpandex_ffi.so 全往返通过；主应用 debug 重装启动 ✓（首跑分支正常渲染、
+  进程存活、无崩溃日志），core 改动无 UI 回归。
+- Windows 构建链（GitHub Actions）：run
+  [46654947191](https://github.com/pandas-coding/pandex/actions/runs/46654947191)
+  （提交 `7f0c355`）：`check` ✓ 6m03s（fmt/clippy/test）；`windows-package`
+  ✓ 10m29s，exe 冒烟通过，artifact `pandex-windows` 33,399,497 bytes
+  （ID 15491213979）。唯一 annotation 为已知的 actions Node.js 20 弃用警告
+  （维护事项）。
+
+**结论**：P9 验收全部通过（instrumented 冒烟、门面一致性测试、构建链回归
+双 .so 共存 + 包体记录）。下一步 = P10（P8 剩余 Windows Hello 可并行补）。
+
 ## P10 Android Autofill 真实接入（替换 spike）
 
 **范围**：`:autofill` 模块从固定虚构凭据升级为真实服务；主进程 ContentProvider；
@@ -394,7 +449,7 @@ Windows CI 打包链含宿主注册产物；构建链回归。
 - [x] P6 数据模型 + 持久化（含 Proton 风格 UI 刷新与刘海安全区修复）
 - [x] P7 超时自动锁定（含会话加固与 Proton Pass 风格应用图标）
 - [ ] P8 生物识别 + 平台密钥管理（Android ✓ 2026-12-01；Windows Hello 待办）
-- [ ] P9 UniFFI 门面
+- [x] P9 UniFFI 门面（2026-12-01）
 - [ ] P10 Android Autofill 真实接入
 - [ ] P11 浏览器扩展 + Native Messaging
 - [ ] P12 同步
