@@ -1,5 +1,6 @@
 package com.pandex.app
 
+import android.annotation.TargetApi
 import android.app.Activity
 import android.content.Intent
 import android.content.res.Configuration
@@ -124,10 +125,9 @@ class MainActivity : Activity() {
             return delegate.defaultDisplay
         }
 
-        // The interface's default methods throw UnsupportedOperationException;
-        // Dialog/PopupWindow reach some of them (createLocalWindowManager is
-        // hidden but its signature types are public, so it can be overridden).
-        // Delegate everything.
+        // Dialog/PopupWindow can call WindowManager default methods, some of
+        // which throw unless delegated. The hidden createLocalWindowManager
+        // hook has public signature types, so it can be implemented here.
 
         // Hidden in the SDK stub (and reflection is hidden-API blocked).
         // The local manager binds sub-windows to their parent; a dialog's
@@ -141,22 +141,29 @@ class MainActivity : Activity() {
             return SecureWindowManager(delegate)
         }
 
+        // These overrides are entry points of the corresponding platform
+        // interface versions; the delegate has the same API requirements.
+        @TargetApi(30)
         override fun getCurrentWindowMetrics(): WindowMetrics {
             return delegate.currentWindowMetrics
         }
 
+        @TargetApi(30)
         override fun getMaximumWindowMetrics(): WindowMetrics {
             return delegate.maximumWindowMetrics
         }
 
+        @TargetApi(31)
         override fun isCrossWindowBlurEnabled(): Boolean {
             return delegate.isCrossWindowBlurEnabled
         }
 
+        @TargetApi(31)
         override fun addCrossWindowBlurEnabledListener(listener: Consumer<Boolean>) {
             delegate.addCrossWindowBlurEnabledListener(listener)
         }
 
+        @TargetApi(31)
         override fun addCrossWindowBlurEnabledListener(
             executor: Executor,
             listener: Consumer<Boolean>
@@ -164,18 +171,22 @@ class MainActivity : Activity() {
             delegate.addCrossWindowBlurEnabledListener(executor, listener)
         }
 
+        @TargetApi(31)
         override fun removeCrossWindowBlurEnabledListener(listener: Consumer<Boolean>) {
             delegate.removeCrossWindowBlurEnabledListener(listener)
         }
 
+        @TargetApi(34)
         override fun addProposedRotationListener(executor: Executor, listener: IntConsumer) {
             delegate.addProposedRotationListener(executor, listener)
         }
 
+        @TargetApi(34)
         override fun removeProposedRotationListener(listener: IntConsumer) {
             delegate.removeProposedRotationListener(listener)
         }
 
+        @TargetApi(35)
         override fun registerTrustedPresentationListener(
             window: IBinder,
             thresholds: TrustedPresentationThresholds,
@@ -185,10 +196,12 @@ class MainActivity : Activity() {
             delegate.registerTrustedPresentationListener(window, thresholds, executor, listener)
         }
 
+        @TargetApi(35)
         override fun unregisterTrustedPresentationListener(listener: Consumer<Boolean>) {
             delegate.unregisterTrustedPresentationListener(listener)
         }
 
+        @TargetApi(35)
         override fun registerBatchedSurfaceControlInputReceiver(
             inputTransferToken: InputTransferToken,
             surfaceControl: SurfaceControl,
@@ -200,6 +213,7 @@ class MainActivity : Activity() {
             )
         }
 
+        @TargetApi(35)
         override fun registerUnbatchedSurfaceControlInputReceiver(
             inputTransferToken: InputTransferToken,
             surfaceControl: SurfaceControl,
@@ -211,21 +225,18 @@ class MainActivity : Activity() {
             )
         }
 
+        @TargetApi(35)
         override fun unregisterSurfaceControlInputReceiver(surfaceControl: SurfaceControl) {
             delegate.unregisterSurfaceControlInputReceiver(surfaceControl)
         }
 
+        @TargetApi(35)
         override fun transferTouchGesture(from: InputTransferToken, to: InputTransferToken): Boolean {
             return delegate.transferTouchGesture(from, to)
         }
 
-        override fun addScreenRecordingCallback(executor: Executor, callback: Consumer<Int>): Int {
-            return delegate.addScreenRecordingCallback(executor, callback)
-        }
-
-        override fun removeScreenRecordingCallback(callback: Consumer<Int>) {
-            delegate.removeScreenRecordingCallback(callback)
-        }
+        // FLAG_SECURE blocks capture without registering recording callbacks
+        // or requesting DETECT_SCREEN_RECORDING.
     }
 
     companion object {

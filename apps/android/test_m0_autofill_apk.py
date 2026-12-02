@@ -22,6 +22,7 @@ class AutofillApkTest(unittest.TestCase):
         )
         self.assertIn("com.pandex.app", manifest)
         self.assertIn(".MainActivity", manifest)
+        self.assertNotIn("android.permission.DETECT_SCREEN_RECORDING", manifest)
         # The real service, its unlock screen and the main-process provider
         # are present in every variant.
         for marker in (
