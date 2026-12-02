@@ -143,20 +143,28 @@ class PandexAutofillService : AutofillService() {
     /** Fetch the encrypted image through the main-process authorization gate. */
     private fun prepareFromProvider(): Boolean = VaultSession.prepareFromProvider(this)
 
-    /** Locked: a single "Unlock Pandex" authentication dataset. After the
-     *  activity returns RESULT_OK the framework re-requests fill and the
-     *  session is unlocked. */
+    private var authRequestCode = 0
+
+    /** Locked: an "Unlock Pandex" authentication presentation. The unlock
+     *  activity returns the datasets via `EXTRA_AUTHENTICATION_RESULT` (the
+     *  documented flow), so the framework applies them directly on RESULT_OK
+     *  without needing a re-fill round-trip. The field ids/domain are passed
+     *  to the activity so it can build that response after unlocking. */
     private fun authResponse(fields: FillFields): FillResponse {
         val ids = listOfNotNull(fields.usernameId, fields.passwordId).toTypedArray()
-        val intent = Intent(this, UnlockActivity::class.java)
+        val domain = fields.webDomain ?: fields.packageName.orEmpty()
+        val intent = Intent(this, UnlockActivity::class.java).apply {
+            putExtra(UnlockActivity.EXTRA_USERNAME_ID, fields.usernameId)
+            putExtra(UnlockActivity.EXTRA_PASSWORD_ID, fields.passwordId)
+            putExtra(UnlockActivity.EXTRA_DOMAIN, domain)
+            putExtra(UnlockActivity.EXTRA_IS_WEB, fields.webDomain != null)
+        }
         val pending = PendingIntent.getActivity(
-            this, 0, intent,
-            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            this, authRequestCode++, intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val presentation = RemoteViews(packageName, android.R.layout.simple_list_item_1)
         presentation.setTextViewText(android.R.id.text1, "Unlock Pandex…")
-        // No SaveInfo here: this response only unlocks the vault; offering a
-        // save before any credential is disclosed confuses the framework.
         return FillResponse.Builder()
             .setAuthentication(ids, pending.intentSender, presentation)
             .build()

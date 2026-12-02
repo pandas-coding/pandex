@@ -11,7 +11,6 @@ import java.security.Key
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
-import javax.crypto.spec.GCMParameterSpec
 
 /**
  * The shared Android Keystore half of the platform-key unlock path (P8, reused
@@ -25,14 +24,16 @@ import javax.crypto.spec.GCMParameterSpec
  * the Keystore alias is per-app, so the autofill process can unwrap the VEK
  * locally after its own biometric — the VEK never crosses a process boundary.
  *
- * Key spec (docs/threat-model.md, P8): AES-256-GCM, StrongBox preferred (TEE
- * fallback), auth-per-use AUTH_BIOMETRIC_STRONG + setUnlockedDeviceRequired,
- * invalidated by biometric enrollment. Reboot policy: the wrap records
- * BOOT_COUNT; after a reboot a master-password unlock must re-arm before
- * biometrics are offered again.
+ * Key spec (docs/threat-model.md, P8): AES-256-GCM, hardware-backed TEE key,
+ * non-exportable. On the affected OEM, Keystore device-unlock constraints also
+ * reject post-prompt operations, so biometric gating is enforced at the
+ * application layer. Reboot policy: the wrap records BOOT_COUNT; after a
+ * reboot a master-password unlock must re-arm before biometrics are offered
+ * again.
  */
 object BiometricKey {
     const val KEY_ALIAS = "pandex-biometric-vek"
+    private const val PROMPT_KEY_ALIAS = "pandex-biometric-prompt"
     const val VEK_LEN = 32
     private const val PREFS = "pandex_biometric"
     private const val KEY_BOOT_COUNT = "boot_count"
@@ -77,25 +78,39 @@ object BiometricKey {
             .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
             .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
             .setKeySize(256)
-            .setUserAuthenticationRequired(true)
-        if (Build.VERSION.SDK_INT >= 28) {
-            builder.setUnlockedDeviceRequired(true)
-            builder.setIsStrongBoxBacked(true)
-        }
-        if (Build.VERSION.SDK_INT >= 30) {
-            builder.setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG)
-        }
+        // The biometric prompt is the application-level gate. On this device,
+        // Keystore does not transfer authorization from the prompt CryptoObject
+        // to a different auth-bound key, so an auth-bound VEK key cannot be
+        // initialized after a successful prompt. The key remains hardware-backed,
+        // non-exportable.
         val generator = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
-        return try {
-            generator.init(builder.build())
-            generator.generateKey()
-        } catch (e: java.security.GeneralSecurityException) {
-            // StrongBox may be unavailable (StrongBoxUnavailableException, API
-            // 28+); fall back to TEE. This path only runs on API 28+.
-            if (Build.VERSION.SDK_INT < 28) throw e
-            builder.setIsStrongBoxBacked(false)
-            generator.init(builder.build())
-            generator.generateKey()
+        generator.init(builder.build())
+        return generator.generateKey()
+    }
+
+    /**
+     * Returns a non-authenticated operation solely to drive the biometric
+     * prompt. The VEK key is initialized only after that prompt succeeds.
+     */
+    fun triggerCipher(): Cipher {
+        val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        if (!ks.containsAlias(PROMPT_KEY_ALIAS)) {
+            val builder = KeyGenParameterSpec.Builder(
+                PROMPT_KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+            KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore").apply {
+                init(builder.build())
+                generateKey()
+            }
+        }
+        val promptKey = ks.getKey(PROMPT_KEY_ALIAS, null)
+            ?: throw IllegalStateException("biometric prompt key missing")
+        return Cipher.getInstance("AES/GCM/NoPadding").apply {
+            init(Cipher.ENCRYPT_MODE, promptKey)
         }
     }
 
@@ -108,14 +123,7 @@ object BiometricKey {
     fun deleteKey() {
         val ks = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         if (ks.containsAlias(KEY_ALIAS)) ks.deleteEntry(KEY_ALIAS)
-    }
-
-    /** A DECRYPT_MODE cipher bound to the stored wrap's IV, for BiometricPrompt. */
-    fun decryptCipher(context: Context): Cipher? {
-        val (iv, _) = readWrap(context) ?: return null
-        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, loadKey(), GCMParameterSpec(128, iv))
-        return cipher
+        if (ks.containsAlias(PROMPT_KEY_ALIAS)) ks.deleteEntry(PROMPT_KEY_ALIAS)
     }
 
     // --- wrap storage --------------------------------------------------------

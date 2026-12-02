@@ -123,20 +123,25 @@ core 不为安全决策读系统时钟（条目元数据时间戳除外），hea
 - 解锁态 core 经 `export_vek()` 把 VEK 副本交给**同进程**宿主；宿主用 Android
   Keystore 的 AES-256-GCM 密钥包裹后落盘 `filesDir/biometric-vek.wrap`
   （`iv[12] || GCM(VEK)[48]`，60 字节，0600）。主密码包裹的 `WrappedVek` 不变。
-- Keystore 密钥：`setUserAuthenticationRequired(true)`，API 30+
-  `setUserAuthenticationParameters(0, AUTH_BIOMETRIC_STRONG)`（28–29 为
-  auth-per-use），`setUnlockedDeviceRequired(true)`；**StrongBox 优先**，
-  `StrongBoxUnavailableException` 回退 TEE。生物识别录入变化使密钥永久失效
-  （默认 `setInvalidatedByBiometricEnrollment(true)`）。
-- 启用（enroll）本身需要一次生物识别验证：auth-bound 密钥的加密操作同样要求
-  认证，宿主以 `BiometricPrompt.CryptoObject` 绑定。
+- **Honor BVL-AN16 兼容路径（2026-12-02 真机验证）**：该设备的 Keystore 不会把
+  `BiometricPrompt` 触发 Cipher 的认证授权传递给另一把 VEK 密钥，且
+  `setUnlockedDeviceRequired(true)` 会使认证回调后的 VEK Cipher 初始化抛
+  `UserNotAuthenticatedException`。因此当前实现使用硬件后端、不可导出的 AES-256-GCM
+  VEK 密钥，不设置 Keystore 用户认证/设备解锁约束；独立非认证触发 Cipher 仅用于承载
+  系统生物识别弹窗，认证成功回调是应用层门禁，之后才执行 VEK 包裹/解包裹。重启锁定、
+  主密码 rearm、内容 AEAD 校验仍保留。该方案降低了 Keystore 对单次操作的约束，换取
+  此 OEM 上可用的生物识别兼容性；威胁边界是应用层认证回调与进程完整性，不宣称
+  Keystore 直接绑定每次 VEK 操作。
+- **标准 Android 路径（其他设备待兼容性验证）**：认证绑定密钥仍是目标方案；若设备能
+  在认证前/后正确处理 auth-bound Cipher，可使用 `AUTH_BIOMETRIC_STRONG`、设备解锁
+  约束与 StrongBox/TEE 回退。
 - 解锁：宿主 `BiometricPrompt` 成功后解包裹 VEK 注入 core；**内容 AEAD tag
   仍是门槛**——错误/篡改的 VEK → `InvalidPassword`，畸形参数 →
   `InvalidPlatformKey`。平台解锁与主密码解锁共用 `enter_unlocked`/`lock`
   清零路径与 P7 活动时间线。
 - **重启策略**：包裹时记录 `Settings.Global.BOOT_COUNT`；重启后计数不符即
   隐藏生物识别、强制主密码。主密码解锁后薄壳发 `rearm`，宿主更新计数恢复
-  生物识别。`setUnlockedDeviceRequired(true)` 另要求重启后先以设备凭据解锁。
+  生物识别。
 - **可撤销**：Disable 删除 wrap 与 Keystore 密钥；生物识别录入变化 →
   `KeyPermanentlyInvalidatedException` → 自动删除 wrap 并提示以主密码重新启用。
 - 能力查询：`Snapshot.platform_unlock_available` 由宿主报告注入

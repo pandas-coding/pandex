@@ -2,7 +2,13 @@ package com.pandex.autofill
 
 import android.os.Handler
 import android.os.Looper
+import android.service.autofill.Dataset
+import android.service.autofill.FillResponse
 import android.service.autofill.SaveCallback
+import android.service.autofill.SaveInfo
+import android.view.autofill.AutofillId
+import android.view.autofill.AutofillValue
+import android.widget.RemoteViews
 import com.pandex.ffi.EntryDraftRecord
 import com.pandex.ffi.PandexException
 import com.pandex.ffi.PandexVault
@@ -42,6 +48,7 @@ object VaultSession {
         val callback: SaveCallback,
     )
 
+
     /** Build (or rebuild) the locked facade from the provider's image. A live
      *  unlocked session is kept as-is so the auth round-trip is not lost. */
     @Synchronized
@@ -79,6 +86,46 @@ object VaultSession {
 
     @Synchronized
     fun facade(): PandexVault? = vault
+
+    /** Build the fill datasets from the unlocked session. The unlock activity
+     *  returns this via `EXTRA_AUTHENTICATION_RESULT` so the framework applies
+     *  it directly (the documented authentication flow — no re-fill needed). */
+    @Synchronized
+    fun buildFillResponse(
+        usernameId: AutofillId?,
+        passwordId: AutofillId?,
+        domain: String,
+        isWeb: Boolean,
+        packageName: String,
+    ): FillResponse? {
+        val v = vault ?: return null
+        if (!isUnlocked()) return null
+        val matches =
+            if (isWeb) v.entriesForDomain(domain) else v.entriesForHost(domain)
+        val response = FillResponse.Builder()
+        for (summary in matches) {
+            val entry = try {
+                v.entry(summary.id)
+            } catch (e: PandexException) {
+                continue
+            }
+            val presentation = RemoteViews(packageName, android.R.layout.simple_list_item_1)
+            presentation.setTextViewText(
+                android.R.id.text1,
+                "${entry.title}  ·  ${entry.username}",
+            )
+            val dataset = Dataset.Builder(presentation)
+            usernameId?.let { dataset.setValue(it, AutofillValue.forText(entry.username)) }
+            passwordId?.let { dataset.setValue(it, AutofillValue.forText(entry.password)) }
+            response.addDataset(dataset.build())
+        }
+        val ids = listOfNotNull(usernameId, passwordId).toTypedArray()
+        if (ids.isNotEmpty()) {
+            response.setSaveInfo(SaveInfo.Builder(SaveInfo.SAVE_DATA_TYPE_PASSWORD, ids).build())
+        }
+        touch()
+        return response.build()
+    }
 
     @Synchronized
     fun unlockWithPlatformKey(vek: ByteArray): Boolean {

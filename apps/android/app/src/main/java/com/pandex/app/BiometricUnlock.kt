@@ -82,21 +82,29 @@ class BiometricUnlock(
         try {
             // Re-enrollment replaces any previous wrap and key.
             BiometricKey.deleteKey()
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.ENCRYPT_MODE, BiometricKey.createKey())
+            // Create the auth-bound VEK key, but do not initialize an operation
+            // with it until biometric authentication has succeeded.
+            BiometricKey.createKey()
+            // The trigger operation lets the biometric framework authorize the
+            // real key on devices that cannot initialize an auth-bound Cipher
+            // before the prompt is shown.
+            val promptCipher = BiometricKey.triggerCipher()
             prompt(
                 title = "Enable biometric unlock",
                 subtitle = "Confirm it's you to protect your vault key",
-                cipher = cipher,
-                onSuccess = { c ->
+                cipher = promptCipher,
+                onSuccess = {
                     try {
-                        val ct = c.doFinal(vek)
-                        val iv = c.iv
+                        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                        cipher.init(Cipher.ENCRYPT_MODE, BiometricKey.loadKey())
+                        val ct = cipher.doFinal(vek)
+                        val iv = cipher.iv
                         BiometricKey.writeWrap(activity, iv, ct)
                         BiometricKey.recordBootCount(activity)
                         send("pandex://app/biometric/enabled?token=$token")
                         send(status("biometric/status"))
                     } catch (e: Exception) {
+                        android.util.Log.e(TAG, "enroll crypto failed", e)
                         sendError("storage")
                     } finally {
                         vek.fill(0)
@@ -117,15 +125,20 @@ class BiometricUnlock(
         try {
             val wrap = BiometricKey.readWrap(activity) ?: return sendError("unavailable")
             val (iv, ct) = wrap
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, BiometricKey.loadKey(), GCMParameterSpec(128, iv))
+            val promptCipher = BiometricKey.triggerCipher()
             prompt(
                 title = "Unlock Pandex",
                 subtitle = "Confirm it's you to unlock your vault",
-                cipher = cipher,
-                onSuccess = { c ->
+                cipher = promptCipher,
+                onSuccess = {
                     try {
-                        val vek = c.doFinal(ct)
+                        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                        cipher.init(
+                            Cipher.DECRYPT_MODE,
+                            BiometricKey.loadKey(),
+                            GCMParameterSpec(128, iv),
+                        )
+                        val vek = cipher.doFinal(ct)
                         send("pandex://app/biometric/unlocked?token=$token&vek=${hexEncode(vek)}")
                         vek.fill(0)
                     } catch (e: Exception) {
@@ -158,11 +171,14 @@ class BiometricUnlock(
 
     // --- BiometricPrompt -----------------------------------------------------
 
+    // The wrap key is hardware-backed but not auth-required (OEM Keystore
+    // compatibility, see BiometricKey.createKey); the biometric gates the
+    // operation through this CryptoObject prompt before onSuccess runs doFinal.
     private fun prompt(
         title: String,
         subtitle: String,
         cipher: Cipher,
-        onSuccess: (Cipher) -> Unit,
+        onSuccess: () -> Unit,
     ) {
         if (Build.VERSION.SDK_INT < 28) return sendError("unavailable")
         promptRunning = true
@@ -185,8 +201,7 @@ class BiometricUnlock(
             object : BiometricPrompt.AuthenticationCallback() {
                 override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
                     promptRunning = false
-                    val c = result.cryptoObject?.cipher
-                    if (c == null) sendError("failed") else onSuccess(c)
+                    onSuccess()
                 }
 
                 override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {

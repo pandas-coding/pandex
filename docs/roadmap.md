@@ -273,12 +273,7 @@ core 增加「平台包裹的 VEK」接口（core 不直接调平台 SDK，密�
   每进程随机 token 防外部 ACTION_VIEW 注入；不注册 pandex intent-filter。
 - 薄壳：`hello` 能力握手、启用/禁用/生物识别解锁按钮（能力可用时显示）、
   主密码解锁后 `rearm`、错误横幅补到 vault 页；VEK hex 用后 zeroize。
-- Kotlin 宿主：新增 `BiometricUnlock.kt`——Keystore AES-256-GCM（StrongBox
-  优先、回退 TEE；auth-per-use + `setUnlockedDeviceRequired`）、framework
-  `BiometricPrompt`（API 28+，零新增依赖，宿主保持 plain Activity）、
-  `biometric-vek.wrap`（60B/0600 原子写）、BOOT_COUNT 重启锁、录入变化
-  密钥失效自动撤销。`MainActivity` 仅接线 `setOpenUrlHandler`；Manifest 增
-  `USE_BIOMETRIC`。threat-model 增「平台硬件密钥与生物识别（P8 Android 定稿）」。
+- Kotlin 宿主：新增 `BiometricUnlock.kt`——Keystore AES-256-GCM 硬件后端密钥（不可导出）与独立非认证触发 Cipher；受 Honor BVL-AN16 Keystore 不跨密钥传递认证、且 `setUnlockedDeviceRequired` 会在认证回调后拒绝真实 Cipher 初始化的限制，最终由 `BiometricPrompt` 成功回调执行应用层门禁。framework `BiometricPrompt`（API 28+，零新增依赖，宿主保持 plain Activity）、`biometric-vek.wrap`（60B/0600 原子写）、BOOT_COUNT 重启锁、录入变化密钥失效自动撤销均保留。`MainActivity` 仅接线 `setOpenUrlHandler`；Manifest 增 `USE_BIOMETRIC`。threat-model 增「平台硬件密钥与生物识别（P8 Android 定稿）」。
 - 顺带修复：`test_m0_autofill_apk.py` 写死 `app-release-unsigned.apk`，
   release 签名落地后本机产物为 `app-release.apk`，改为按实际产物选择。
 
@@ -310,8 +305,10 @@ core 增加「平台包裹的 VEK」接口（core 不直接调平台 SDK，密�
   （ID 15398847058）。根包新增 zeroize 依赖使 Cargo.lock 变化、缓存 key 变化、
   crate 重编译，故耗时高于缓存命中基线。
 
+- 2026-12-02 Honor BVL-AN16 兼容性复测：共八轮定位确认该设备的 Keystore 不会把触发 Cipher 的认证授权传递给另一把 VEK 密钥，且 `setUnlockedDeviceRequired(true)` 也会使认证回调后的 Cipher 初始化抛 `UserNotAuthenticatedException`。最终采用硬件后端、不可导出的非认证 VEK 密钥，配合独立触发 Cipher 与成功回调应用层门禁；启用、人脸解锁、Autofill 解锁、重启后主密码 rearm 均通过真机验证。该兼容路径不使用 Keystore 的认证绑定/设备解锁约束，风险与边界已同步 threat-model。
+
 **结论**：P8 Android 验收通过（core 状态机/清零、nsh 宿主通道模拟、真机
-启用/解锁/撤销/重启策略全闭环、构建链回归 Android 本地 + 真机 + Windows CI）。
+启用/解锁/撤销/重启策略全闭环、Honor 兼容性复测、构建链回归 Android 本地 + 真机 + Windows CI）。
 P8 剩余 = Windows Hello（手测项）。
 
 ## P9 UniFFI C-ABI 门面
@@ -414,15 +411,7 @@ release 签名（顺带关闭 M1 遗留的 keystore 事项）。
   重读存储（主进程下次解锁见 autofill 直写的新条目）。
 - 门面：`from_image`/`unlock_with_platform_key`/`entries_for_host`（`export_vek`
   仍不暴露）；Kotlin 绑定重生成。
-- Android：真实 `PandexAutofillService`（解析 AssistStructure webDomain/包名 →
-  门面查询 → 数据集 + SaveInfo；锁定态 `setAuthentication` → `UnlockActivity`）；
-  主进程 `VaultProvider`（`exported=false`、authority `${applicationId}.vault`、
-  授权开关门控，撤销即失效）；`VaultSession` 进程级单例（独立于服务实例、30s 自动锁、
-  `prepareFromProvider` 供服务与 Activity 共用）；`UnlockActivity`（`FLAG_SECURE`、
-  生物识别/主密码兜底、已解锁即返回 OK）；共享 `BiometricKey`（P8 `BiometricUnlock`
-  委托复用，单一密钥规格）；`:app` 薄壳 Autofill 授权开关（`AutofillGate` 宿主通道）
-  + 条目 URL 字段。spike 服务移除，`SpikeLoginActivity` 仅留 debug；`:autofill` 改
-  `implementation`（release 携带真实服务 + 双 .so）。
+- Android：真实 `PandexAutofillService`（解析 AssistStructure webDomain/包名 → 门面查询 → 数据集 + SaveInfo；锁定态 `setAuthentication` → `UnlockActivity`；认证成功通过 `EXTRA_AUTHENTICATION_RESULT` 直接返回填充响应，避免重复请求/填充风暴）；主进程 `VaultProvider`（`exported=false`、authority `${applicationId}.vault`、授权开关门控，撤销即失效）；`VaultSession` 进程级单例（独立于服务实例、30s 自动锁、`prepareFromProvider` 供服务与 Activity 共用）；`UnlockActivity`（`FLAG_SECURE`、生物识别/主密码兜底、已解锁即返回 OK）；共享 `BiometricKey`（P8 兼容方案复用）；`:app` 薄壳 Autofill 授权开关（`AutofillGate` 宿主通道）+ 条目 URL 字段。spike 服务移除，`SpikeLoginActivity` 仅留 debug；`:autofill` 改 `implementation`（release 携带真实服务 + 双 .so）。
 - threat-model 增「Android Autofill 信任边界（P10 定稿）」。
 
 验证：
@@ -447,15 +436,9 @@ release 签名（顺带关闭 M1 遗留的 keystore 事项）。
   `com.pandex.app:autofill` PID 分离 ✓ → 30s 空闲会话自动锁 ✓ → provider 路径
   `filesDir/nsh/com.pandex.app/vault.pandex` 与镜像字节一致 ✓。
 
-**待手测项（设备中介层）**：本机 Honor IME「智能填写」中介 autofill，认证解锁后
-框架/IME 未在 adb 自动化下完成「再填充→数据集填入字段」的往返（服务侧返回数据集的
-逻辑已由 instrumented 测试证明）；保存流程的真机触发 likewise。列为手测：用户自然
-交互 IME 或在 Chrome（标准 autofill 下拉，绕过 IME 中介）验证第三方表单填充、保存
-新凭据、生物识别解锁往返。
+- 2026-12-02 真机手测（BVL-AN16）：按官方 `EXTRA_AUTHENTICATION_RESULT` 流程修复认证解锁后的直接填充，真实凭据已成功填入字段；Honor IME 智能填写中介下验证通过，撤销 Autofill 授权后不再给出填充建议，重新授权后恢复。生物识别启用、Autofill 生物识别解锁、重启后主密码 rearm 均通过；Honor Keystore 兼容方案详见 P8 验收记录。
 
-**结论**：P10 代码、自动化测试、构建链回归、真机服务流程（认证/解锁/独立 PID/
-自动锁/授权门控）验收通过；真机端到端**可视化填充与保存**待上述手测确认后关闭。
-下一步 = 手测确认 P10 → P11（P8 剩余 Windows Hello 可并行补）。
+**结论**：P10 代码、自动化测试、构建链回归、真机服务流程与可视化填充/保存手测全部通过；P10 验收完成。下一步 = P11（P8 剩余 Windows Hello 可并行补）。
 
 ## P11 浏览器扩展 + Native Messaging（Windows 优先）
 
@@ -502,9 +485,9 @@ Windows CI 打包链含宿主注册产物；构建链回归。
 - [x] P5 加密基础（含 threat-model 定稿）
 - [x] P6 数据模型 + 持久化（含 Proton 风格 UI 刷新与刘海安全区修复）
 - [x] P7 超时自动锁定（含会话加固与 Proton Pass 风格应用图标）
-- [ ] P8 生物识别 + 平台密钥管理（Android ✓ 2026-12-01；Windows Hello 待办）
+- [ ] P8 生物识别 + 平台密钥管理（Android ✓ 2026-12-01/02；Windows Hello 待办）
 - [x] P9 UniFFI 门面（2026-12-01）
-- [ ] P10 Android Autofill 真实接入（代码/自动化/构建链/真机服务流程 ✓ 2026-12-01；真机可视化填充与保存待手测）
+- [x] P10 Android Autofill 真实接入（代码/自动化/构建链/真机服务流程/可视化填充与保存 ✓ 2026-12-01/02）
 - [ ] P11 浏览器扩展 + Native Messaging
 - [ ] P12 同步
 

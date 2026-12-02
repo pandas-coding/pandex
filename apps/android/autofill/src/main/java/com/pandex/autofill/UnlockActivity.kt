@@ -34,11 +34,21 @@ class UnlockActivity : Activity() {
     private lateinit var error: TextView
     private var biometricStarted = false
 
+    // Fill-authentication target (passed by the service); null for a save launch.
+    private var usernameId: android.view.autofill.AutofillId? = null
+    private var passwordId: android.view.autofill.AutofillId? = null
+    private var domain: String = ""
+    private var isWeb = false
+
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        usernameId = intent.getParcelableExtra(EXTRA_USERNAME_ID)
+        passwordId = intent.getParcelableExtra(EXTRA_PASSWORD_ID)
+        domain = intent.getStringExtra(EXTRA_DOMAIN).orEmpty()
+        isWeb = intent.getBooleanExtra(EXTRA_IS_WEB, false)
         // Already unlocked (e.g. the framework re-launched us after a prior
-        // unlock): return OK immediately so it re-requests fill with datasets.
+        // unlock): return the datasets immediately.
         if (VaultSession.isUnlocked()) {
             finishOk()
             return
@@ -125,8 +135,7 @@ class UnlockActivity : Activity() {
         try {
             val wrap = BiometricKey.readWrap(this) ?: return
             val (iv, ct) = wrap
-            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-            cipher.init(Cipher.DECRYPT_MODE, BiometricKey.loadKey(), GCMParameterSpec(128, iv))
+            val promptCipher = BiometricKey.triggerCipher()
             val prompt = BiometricPrompt.Builder(this)
                 .setTitle(getString(R.string.pandex_unlock_title))
                 .setSubtitle(getString(R.string.pandex_unlock_subtitle))
@@ -135,14 +144,19 @@ class UnlockActivity : Activity() {
                 }
                 .build()
             prompt.authenticate(
-                BiometricPrompt.CryptoObject(cipher),
+                BiometricPrompt.CryptoObject(promptCipher),
                 CancellationSignal(),
                 mainExecutor,
                 object : BiometricPrompt.AuthenticationCallback() {
                     override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                        val c = result.cryptoObject?.cipher ?: return showError("Biometric unlock failed")
                         try {
-                            val vek = c.doFinal(ct)
+                            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+                            cipher.init(
+                                Cipher.DECRYPT_MODE,
+                                BiometricKey.loadKey(),
+                                GCMParameterSpec(128, iv),
+                            )
+                            val vek = cipher.doFinal(ct)
                             val ok = VaultSession.unlockWithPlatformKey(vek)
                             vek.fill(0)
                             if (ok) finishOk() else showError("Biometric unlock failed")
@@ -184,10 +198,23 @@ class UnlockActivity : Activity() {
     }
 
     private fun finishOk() {
-        // A pending save (if any) is completed here; for fill auth this is a
-        // no-op and the framework re-requests fill on RESULT_OK.
+        // A pending save (if any) is completed here.
         VaultSession.completePendingSave()
-        setResult(RESULT_OK)
+        // Fill authentication: return the datasets via EXTRA_AUTHENTICATION_RESULT
+        // so the framework applies them directly (the documented flow).
+        val reply = android.content.Intent()
+        if (usernameId != null || passwordId != null) {
+            val response = VaultSession.buildFillResponse(
+                usernameId, passwordId, domain, isWeb, packageName,
+            )
+            if (response != null) {
+                reply.putExtra(
+                    android.view.autofill.AutofillManager.EXTRA_AUTHENTICATION_RESULT,
+                    response,
+                )
+            }
+        }
+        setResult(RESULT_OK, reply)
         finish()
     }
 
@@ -205,5 +232,12 @@ class UnlockActivity : Activity() {
     private fun showError(message: String) {
         error.text = message
         error.visibility = View.VISIBLE
+    }
+
+    companion object {
+        const val EXTRA_USERNAME_ID = "pandex.username_id"
+        const val EXTRA_PASSWORD_ID = "pandex.password_id"
+        const val EXTRA_DOMAIN = "pandex.domain"
+        const val EXTRA_IS_WEB = "pandex.is_web"
     }
 }
