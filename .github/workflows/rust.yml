@@ -73,15 +73,9 @@ jobs:
         timeout-minutes: 2
         shell: pwsh
         run: |
-          $exe = Get-ChildItem -Path .nsh/out -Recurse -Filter *.exe | Select-Object -First 1
-          if ($null -eq $exe) {
-            throw "Windows package did not contain an executable"
-          }
-
-          $zip = Get-ChildItem -Path .nsh/out -Recurse -Filter *.zip | Select-Object -First 1
-          if ($null -eq $zip) {
-            throw "Windows package did not contain a zip bundle"
-          }
+          $exe = Get-Item -LiteralPath '.nsh/out/Pandex/Pandex.exe' -ErrorAction Stop
+          $zip = Get-Item -LiteralPath '.nsh/out/Pandex.zip' -ErrorAction Stop
+          Write-Host "Launching $($exe.FullName) from bundle $($zip.Name)"
 
           $process = Start-Process -FilePath $exe.FullName -WorkingDirectory $exe.DirectoryName -PassThru
           $native = $null
