@@ -22,6 +22,11 @@ use pandex_core::{
 };
 use zeroize::Zeroize;
 
+#[cfg(windows)]
+mod ipc;
+#[cfg(any(windows, test))]
+mod ipc_dispatch;
+
 #[native_module("pandex/native")]
 fn native(registry: &mut Registry) {
     registry.register::<App>();
@@ -37,7 +42,10 @@ struct AppState {
 #[component]
 pub fn App() -> impl IntoElement {
     apply_app_theme();
-    let store: Box<dyn VaultStore> = match data_dir() {
+    let data_path = data_dir();
+    #[cfg(windows)]
+    let browser_ipc_enabled = data_path.is_some();
+    let store: Box<dyn VaultStore> = match data_path {
         Some(dir) => Box::new(FileStore::new(dir.join("vault.pandex"))),
         None => Box::new(MemoryStore::new()),
     };
@@ -98,6 +106,32 @@ pub fn App() -> impl IntoElement {
         f_password.set(String::new());
         f_url.set(String::new());
     });
+    #[cfg(windows)]
+    if browser_ipc_enabled {
+        match ipc::start() {
+            Ok(requests) => {
+                let requests = RefCell::new(requests);
+                let state = Rc::clone(&state);
+                let clear_secrets = Rc::clone(&clear_secrets);
+                let refresh = Rc::clone(&refresh);
+                set_interval(Duration::from_millis(50), move || {
+                    let command = requests.borrow_mut().try_recv();
+                    if let Ok(command) = command
+                        && !command.reply.is_closed()
+                    {
+                        if state.core.borrow_mut().tick(now_secs()) {
+                            clear_secrets();
+                            refresh();
+                        }
+                        let response =
+                            ipc_dispatch::dispatch(&state.core.borrow(), command.request);
+                        let _ = command.reply.send(response);
+                    }
+                });
+            }
+            Err(error) => eprintln!("Could not start Pandex browser IPC: {error}"),
+        }
+    }
     {
         let state = Rc::clone(&state);
         let clear_secrets = Rc::clone(&clear_secrets);

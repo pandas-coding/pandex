@@ -67,7 +67,10 @@ jobs:
       - name: Package Windows app
         shell: pwsh
         run: nsh package --target windows --out .nsh/out
-      - name: Smoke test Windows package
+      - name: Build Windows Native Messaging host
+        run: cargo build --release --locked -p pandex-native-host
+      - name: Smoke test Windows package and browser IPC
+        timeout-minutes: 2
         shell: pwsh
         run: |
           $exe = Get-ChildItem -Path .nsh/out -Recurse -Filter *.exe | Select-Object -First 1
@@ -81,14 +84,63 @@ jobs:
           }
 
           $process = Start-Process -FilePath $exe.FullName -WorkingDirectory $exe.DirectoryName -PassThru
-          Start-Sleep -Seconds 5
-          if ($process.HasExited) {
-            throw "Packaged Windows executable exited during smoke test with code $($process.ExitCode)"
+          $native = $null
+          try {
+            Start-Sleep -Seconds 5
+            if ($process.HasExited) {
+              throw "Packaged Windows executable exited during smoke test with code $($process.ExitCode)"
+            }
+
+            $info = [Diagnostics.ProcessStartInfo]::new((Resolve-Path 'target/release/pandex-native-host.exe').Path)
+            $info.UseShellExecute = $false
+            $info.RedirectStandardInput = $true
+            $info.RedirectStandardOutput = $true
+            $native = [Diagnostics.Process]::Start($info)
+            $writer = [IO.BinaryWriter]::new($native.StandardInput.BaseStream)
+            $reader = [IO.BinaryReader]::new($native.StandardOutput.BaseStream)
+            function Invoke-PandexNative($json) {
+              $bytes = [Text.Encoding]::UTF8.GetBytes($json)
+              $writer.Write([int]$bytes.Length)
+              $writer.Write($bytes)
+              $writer.Flush()
+              $length = $reader.ReadInt32()
+              if ($length -le 0 -or $length -gt 1MB) { throw "Invalid Native Messaging frame length" }
+              $reply = $reader.ReadBytes($length)
+              if ($reply.Length -ne $length) { throw "Truncated Native Messaging reply" }
+              [Text.Encoding]::UTF8.GetString($reply) | ConvertFrom-Json
+            }
+            $hello = Invoke-PandexNative '{"type":"hello","client":"pandex-ci","version":1}'
+            $status = Invoke-PandexNative '{"type":"status"}'
+            $get = Invoke-PandexNative '{"type":"get","id":"ci"}'
+            if ($hello.type -ne 'hello' -or $hello.version -ne 1 -or
+                $status.type -ne 'status' -or $status.locked -ne $true -or
+                $get.type -ne 'error' -or $get.code -ne 'locked') {
+              throw "Unexpected response from packaged Pandex over browser IPC"
+            }
+          } finally {
+            if ($null -ne $native -and !$native.HasExited) { $native.Kill() }
+            if (!$process.HasExited) { Stop-Process -Id $process.Id -Force }
           }
-          Stop-Process -Id $process.Id -Force
       - name: Upload Windows package
         uses: actions/upload-artifact@v4
         with:
           name: pandex-windows
           path: .nsh/out
           if-no-files-found: error
+
+  browser-extension:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: extensions/browser
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: extensions/browser/package-lock.json
+      - name: Build browser extension
+        run: npm ci && npm run build
+      - name: Check browser manifests
+        run: node -e "for (const file of ['manifest.chrome.json', 'manifest.firefox.json']) JSON.parse(require('fs').readFileSync(file))"

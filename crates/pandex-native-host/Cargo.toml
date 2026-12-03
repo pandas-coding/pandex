@@ -1,0 +1,10 @@
+[package]
+name = "pandex-native-host"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[target.'cfg(windows)'.dependencies]
+pandex-native-protocol = { path = "../pandex-native-protocol" }
+serde_json = "1.0.154"
+zeroize = "1.9"

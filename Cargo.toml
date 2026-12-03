@@ -5,13 +5,14 @@ edition = "2024"
 publish = false
 
 [workspace]
-members = ["crates/pandex-core", "crates/pandex-ffi"]
+members = ["crates/pandex-core", "crates/pandex-ffi", "crates/pandex-native-protocol", "crates/pandex-native-host"]
 
 [dependencies]
 nsh-core = "0.6.1"
 nsh-base = "0.6.1"
 env_logger = "0.11"
 pandex-core = { path = "crates/pandex-core" }
+pandex-native-protocol = { path = "crates/pandex-native-protocol" }
 serde_json = "1.0.154"
 zeroize = "1.9"
 
@@ -23,3 +24,8 @@ nsh-platform-macos = { version = "0.6.1", default-features = false, features = [
 
 [target.'cfg(target_os = "windows")'.dependencies]
 nsh-platform-windows = { version = "0.6.1", default-features = false, features = ["shader", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term", "websocket", "updater", "svg", "net"] }
+tokio = { version = "1", features = ["sync", "time", "io-util"] }
+url = "2"
+
+[dev-dependencies]
+url = "2"

@@ -2590,7 +2590,10 @@ dependencies = [
  "nsh-platform-macos",
  "nsh-platform-windows",
  "pandex-core",
+ "pandex-native-protocol",
  "serde_json",
+ "tokio",
+ "url",
  "zeroize",
 ]
 
@@ -3081,6 +3084,25 @@ dependencies = [
  "thiserror 2.0.21",
  "uniffi",
  "zeroize",
+]
+
+[[package]]
+name = "pandex-native-host"
+version = "0.1.0"
+dependencies = [
+ "pandex-native-protocol",
+ "serde_json",
+ "zeroize",
+]
+
+[[package]]
+name = "pandex-native-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
