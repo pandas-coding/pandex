@@ -1,4 +1,5 @@
 use std::io::{self, Read, Write};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -6,6 +7,11 @@ use serde::{Deserialize, Serialize};
 pub mod windows;
 
 pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
+
+/// How long the app may hold a `get`/`save` request while the user decides.
+/// The pipe and the host both wait this long; the app auto-denies a few
+/// seconds earlier so the browser sees a decision, not a timeout.
+pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -51,6 +57,8 @@ pub enum ErrorCode {
     Locked,
     NotFound,
     ApprovalRequired,
+    /// The user revoked browser access in the app (the session gate is off).
+    Disabled,
     HostUnavailable,
 }
 
@@ -151,6 +159,18 @@ mod tests {
         let json = String::from_utf8(encode_response(&response).unwrap()).unwrap();
         assert!(json.contains("password"));
         assert!(!json.contains("notes"));
+    }
+
+    #[test]
+    fn disabled_serializes_as_a_stable_wire_code() {
+        let json = String::from_utf8(
+            encode_response(&Response::Error {
+                code: ErrorCode::Disabled,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(json, r#"{"type":"error","code":"disabled"}"#);
     }
 
     #[test]

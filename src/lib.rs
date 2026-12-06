@@ -75,6 +75,13 @@ pub fn App() -> impl IntoElement {
     // P10 autofill authorization: the host's report of the revocable gate.
     let af_enabled = signal(true);
     let af_token = signal(String::new());
+    // P11 browser access: the revocable session gate and the get/save request
+    // parked for the user's decision. Only the Windows app serves the pipe;
+    // on other platforms these signals stay inert and the UI helpers no-op.
+    let browser_enabled = signal(true);
+    let browser_request = signal(Option::<BrowserRequest>::None);
+    #[cfg(windows)]
+    let browser_pending: Rc<RefCell<Option<ipc::Pending>>> = Rc::new(RefCell::new(None));
 
     let refresh: Rc<dyn Fn()> = {
         let state = Rc::clone(&state);
@@ -114,24 +121,115 @@ pub fn App() -> impl IntoElement {
                 let state = Rc::clone(&state);
                 let clear_secrets = Rc::clone(&clear_secrets);
                 let refresh = Rc::clone(&refresh);
+                let browser_pending = Rc::clone(&browser_pending);
                 set_interval(Duration::from_millis(50), move || {
+                    let now = now_secs();
+                    if state.core.borrow_mut().tick(now) {
+                        clear_secrets();
+                        refresh();
+                    }
+                    // A parked request auto-denies on its deadline, on lock,
+                    // on revocation, or when the browser hangs up. The
+                    // deadline is a few seconds under the pipe/host timeout
+                    // so the browser sees a decision, not a timeout.
+                    let expired = browser_pending.borrow().as_ref().is_some_and(|p| {
+                        now >= p.deadline_secs
+                            || p.reply.is_closed()
+                            || state.core.borrow().snapshot().is_locked
+                            || !browser_enabled.get()
+                    });
+                    if expired {
+                        if let Some(p) = browser_pending.borrow_mut().take() {
+                            let _ = p.reply.send(ipc_dispatch::deny(p.request));
+                        }
+                        browser_request.set(None);
+                    }
                     let command = requests.borrow_mut().try_recv();
                     if let Ok(command) = command
                         && !command.reply.is_closed()
                     {
-                        if state.core.borrow_mut().tick(now_secs()) {
-                            clear_secrets();
-                            refresh();
+                        match ipc_dispatch::dispatch(
+                            &state.core.borrow(),
+                            browser_enabled.get(),
+                            command.request,
+                        ) {
+                            ipc_dispatch::Dispatch::Reply(response) => {
+                                let _ = command.reply.send(response);
+                            }
+                            ipc_dispatch::Dispatch::Approval(request) => {
+                                if browser_pending.borrow().is_some() {
+                                    // One decision at a time: a second request
+                                    // while one is parked is denied outright.
+                                    let _ = command.reply.send(ipc_dispatch::deny(request));
+                                } else {
+                                    let view = browser_request_view(&state.core.borrow(), &request);
+                                    *browser_pending.borrow_mut() = Some(ipc::Pending {
+                                        request,
+                                        reply: command.reply,
+                                        deadline_secs: now
+                                            + pandex_native_protocol::APPROVAL_TIMEOUT.as_secs()
+                                            - 5,
+                                    });
+                                    browser_request.set(view);
+                                }
+                            }
                         }
-                        let response =
-                            ipc_dispatch::dispatch(&state.core.borrow(), command.request);
-                        let _ = command.reply.send(response);
                     }
                 });
             }
             Err(error) => eprintln!("Could not start Pandex browser IPC: {error}"),
         }
     }
+    #[cfg(windows)]
+    let (browser_allow, browser_deny, browser_toggle): BrowserControls = {
+        let allow = {
+            let state = Rc::clone(&state);
+            let browser_pending = Rc::clone(&browser_pending);
+            let refresh = Rc::clone(&refresh);
+            let touch = Rc::clone(&touch);
+            Rc::new(move || {
+                touch();
+                if let Some(p) = browser_pending.borrow_mut().take() {
+                    let response = ipc_dispatch::approve(&mut state.core.borrow_mut(), p.request);
+                    let _ = p.reply.send(response);
+                    browser_request.set(None);
+                    refresh();
+                }
+            })
+        };
+        let deny = {
+            let browser_pending = Rc::clone(&browser_pending);
+            let touch = Rc::clone(&touch);
+            Rc::new(move || {
+                touch();
+                if let Some(p) = browser_pending.borrow_mut().take() {
+                    let _ = p.reply.send(ipc_dispatch::deny(p.request));
+                }
+                browser_request.set(None);
+            })
+        };
+        let toggle = {
+            let browser_pending = Rc::clone(&browser_pending);
+            let touch = Rc::clone(&touch);
+            Rc::new(move || {
+                touch();
+                let enabled = !browser_enabled.get();
+                browser_enabled.set(enabled);
+                if !enabled {
+                    if let Some(p) = browser_pending.borrow_mut().take() {
+                        let _ = p.reply.send(ipc_dispatch::deny(p.request));
+                    }
+                    browser_request.set(None);
+                }
+            })
+        };
+        (allow, deny, toggle)
+    };
+    #[cfg(not(windows))]
+    let (browser_allow, browser_deny, browser_toggle): BrowserControls = {
+        let noop: Rc<dyn Fn()> = Rc::new(|| {});
+        (Rc::clone(&noop), Rc::clone(&noop), noop)
+    };
     {
         let state = Rc::clone(&state);
         let clear_secrets = Rc::clone(&clear_secrets);
@@ -496,6 +594,9 @@ pub fn App() -> impl IntoElement {
                         let bio_enable = Rc::clone(&bio_enable);
                         let bio_disable = Rc::clone(&bio_disable);
                         let af_toggle = Rc::clone(&af_toggle);
+                        let browser_allow = Rc::clone(&browser_allow);
+                        let browser_deny = Rc::clone(&browser_deny);
+                        let browser_toggle = Rc::clone(&browser_toggle);
                         move || {
                             let state_unlock = Rc::clone(&state);
                             let unlock_screen = {
@@ -568,6 +669,9 @@ pub fn App() -> impl IntoElement {
                                 let bio_enable = Rc::clone(&bio_enable);
                                 let bio_disable = Rc::clone(&bio_disable);
                                 let af_toggle = Rc::clone(&af_toggle);
+                                let browser_allow = Rc::clone(&browser_allow);
+                                let browser_deny = Rc::clone(&browser_deny);
+                                let browser_toggle = Rc::clone(&browser_toggle);
                                 move || {
                                     let entries = state.entries;
                                     let open_edit = Rc::clone(&open_edit);
@@ -768,6 +872,11 @@ pub fn App() -> impl IntoElement {
                                                         )),
                                                 ),
                                         )
+                                        .child(browser_approval_card(
+                                            browser_request,
+                                            Rc::clone(&browser_allow),
+                                            Rc::clone(&browser_deny),
+                                        ))
                                         .child(when(move || form_open.get(), form).otherwise(list))
                                         .child(when(
                                             move || !form_open.get(),
@@ -833,6 +942,15 @@ pub fn App() -> impl IntoElement {
                                                             theme().secondary_foreground
                                                         }),
                                                     )
+                                            }
+                                        }))
+                                        .child(when(move || !form_open.get(), {
+                                            let browser_toggle = Rc::clone(&browser_toggle);
+                                            move || {
+                                                browser_toggle_row(
+                                                    browser_enabled,
+                                                    Rc::clone(&browser_toggle),
+                                                )
                                             }
                                         }))
                                 }
@@ -901,6 +1019,137 @@ pub fn App() -> impl IntoElement {
 /// clock of its own for security decisions.
 fn now_secs() -> u64 {
     (nsh_core::time::unix_ms() / 1000.0) as u64
+}
+
+/// Allow / deny / revoke controls for the parked browser request.
+type BrowserControls = (Rc<dyn Fn()>, Rc<dyn Fn()>, Rc<dyn Fn()>);
+
+/// The render-ready projection of a parked browser request. Never carries a
+/// password: the fill card shows only what the list already shows.
+#[derive(Clone, PartialEq)]
+struct BrowserRequest {
+    /// "fill" (get) or "save".
+    kind: &'static str,
+    title: String,
+    username: String,
+    origin: String,
+}
+
+#[cfg(windows)]
+fn browser_request_view(
+    core: &Core,
+    request: &pandex_native_protocol::Request,
+) -> Option<BrowserRequest> {
+    use pandex_native_protocol::Request;
+    match request {
+        Request::Get { id } => core
+            .entries()
+            .into_iter()
+            .find(|entry| &entry.id == id)
+            .map(|entry| BrowserRequest {
+                kind: "fill",
+                title: entry.title,
+                username: entry.username,
+                origin: String::new(),
+            }),
+        Request::Save { origin, fields } => Some(BrowserRequest {
+            kind: "save",
+            title: String::new(),
+            username: fields.first().cloned().unwrap_or_default(),
+            origin: origin.clone(),
+        }),
+        _ => None,
+    }
+}
+
+/// The get/save confirmation card. Only the Windows app parks requests, so
+/// other platforms render nothing (the signals never leave `None`).
+#[cfg(windows)]
+fn browser_approval_card(
+    request: Signal<Option<BrowserRequest>>,
+    allow: Rc<dyn Fn()>,
+    deny: Rc<dyn Fn()>,
+) -> impl IntoElement {
+    when(
+        move || request.get().is_some(),
+        move || {
+            view()
+                .gap_3()
+                .bg(move || theme().card)
+                .rounded(px(14.0))
+                .border(px(1.0))
+                .border_color(move || theme().primary)
+                .px_4()
+                .py_3()
+                .child(
+                    text("Browser request")
+                        .text_size(px(16.0))
+                        .font_weight(FontWeight::BOLD),
+                )
+                .child(
+                    text(move || match request.get() {
+                        Some(r) if r.kind == "save" => {
+                            format!("Save login for {} ({})?", r.origin, r.username)
+                        }
+                        Some(r) => {
+                            format!("Fill \"{}\" ({}) in the browser?", r.title, r.username)
+                        }
+                        None => String::new(),
+                    })
+                    .text_size(px(14.0))
+                    .text_color(move || theme().muted_foreground),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .gap_2()
+                        .child(button("Allow", true, false, Rc::clone(&allow)))
+                        .child(button("Deny", false, false, Rc::clone(&deny))),
+                )
+        },
+    )
+}
+
+#[cfg(not(windows))]
+fn browser_approval_card(
+    _request: Signal<Option<BrowserRequest>>,
+    _allow: Rc<dyn Fn()>,
+    _deny: Rc<dyn Fn()>,
+) -> impl IntoElement {
+    view()
+}
+
+/// The revocable browser-access gate (P11, aligned with the P10 autofill
+/// toggle). Windows-only; other platforms render nothing.
+#[cfg(windows)]
+fn browser_toggle_row(enabled: Signal<bool>, toggle: Rc<dyn Fn()>) -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .px_5()
+        .py_3()
+        .rounded(px(12.0))
+        .bg(move || theme().secondary)
+        .active(|s| s.opacity(0.6))
+        .on_press(move || toggle())
+        .child(
+            text(move || {
+                if enabled.get() {
+                    "Browser filling: On"
+                } else {
+                    "Browser filling: Off"
+                }
+            })
+            .text_size(px(16.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(move || theme().secondary_foreground),
+        )
+}
+
+#[cfg(not(windows))]
+fn browser_toggle_row(_enabled: Signal<bool>, _toggle: Rc<dyn Fn()>) -> impl IntoElement {
+    view()
 }
 
 /// Apply the Proton theme from `nsh.json` at runtime so every entry point —

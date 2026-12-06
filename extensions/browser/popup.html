@@ -1,6 +1,18 @@
 <!doctype html>
 <meta charset="utf-8">
 <title>Pandex</title>
-<style>body{width:260px;margin:0;padding:16px;font:14px system-ui;color:#1c1b22}h1{font-size:18px;margin:0 0 12px}#state{padding:10px;border-radius:8px;background:#eceaf3}.locked{color:#6b6779}</style>
-<h1>Pandex</h1><div id="state" class="locked">Checking Pandex…</div>
-<script type="module" src="dist/popup.js"></script>
+<style>
+body{width:280px;margin:0;padding:16px;font:14px system-ui;color:#1c1b22}
+h1{font-size:18px;margin:0 0 12px}
+#state{padding:10px;border-radius:8px;background:#eceaf3}
+.locked{color:#6b6779}
+#entries{display:flex;flex-direction:column;gap:8px;margin-top:12px}
+.entry{display:flex;flex-direction:column;align-items:flex-start;gap:2px;padding:10px;border:0;border-radius:8px;background:#eceaf3;font:14px system-ui;color:#1c1b22;cursor:pointer;text-align:left}
+.entry:hover{background:#e2dfEA}
+.entry .title{font-weight:600}
+.entry .username{font-size:12px;color:#6b6779}
+</style>
+<h1>Pandex</h1>
+<div id="state" class="locked">Checking Pandex…</div>
+<div id="entries"></div>
+<script src="dist/popup.js"></script>

@@ -1,12 +1,1 @@
-{
-  "name": "pandex-browser-extension",
-  "private": true,
-  "version": "0.1.0",
-  "scripts": {
-    "build": "tsc --project tsconfig.json"
-  },
-  "devDependencies": {
-    "@types/chrome": "^0.0.280",
-    "typescript": "^5.7.2"
-  }
-}
+{"name": "pandex-browser-extension", "private": true, "version": "0.1.0", "scripts": {"build": "tsc --project tsconfig.json && node build.mjs"}, "devDependencies": {"@types/chrome": "^0.0.280", "esbuild": "^0.25.0", "typescript": "^5.7.2"}}

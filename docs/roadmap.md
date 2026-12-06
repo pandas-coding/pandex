@@ -456,6 +456,32 @@ NSH Windows app 内 Native Messaging 宿主。
 **验收**：Chromium/Firefox 手测填充与保存；未解锁时扩展只读锁定态；
 Windows CI 打包链含宿主注册产物；构建链回归。
 
+**进展（2026-12-06 验收完成）**：
+
+- 切片 1/2（协议 v1 + 扩展骨架、Windows 宿主 + 管道 IPC）已合入 main
+  （`7008561`、冒烟修复 `4e4eebd`，CI run 47135405874 全绿）。
+- 切片 3 注册与安装集成：`crates/pandex-native-host/windows/` manifest 模板 +
+  `register-host.ps1`（HKCU 每用户 Chrome/Chromium/Edge/Firefox，含卸载，免管理员）；
+  扩展 ID 钉住（Chrome manifest `key` → `nfheclachpbfejcdaojpomfcdedhdbkn`；
+  Firefox gecko `pandex-browser@pandex.app`）；CI `windows-package` 产物含
+  `.nsh/out/browser/` 注册套件并冒烟注册/卸载，`browser-extension` job 校验 ID 一致性。
+- 切片 4 确认流程：get/save 挂起待审批（Allow/Deny 卡；55s 自动拒早于管道/宿主
+  60s 超时；锁定/撤销/浏览器挂断自动拒；同时只挂一条）；「Browser filling: On/Off」
+  撤销开关（`disabled` 错误码）；save 批准按域名+用户名更新或新建条目；宿主改纯转发
+  （不再拦截 Entry/Saved）；扩展补表单提交捕获与 popup 匹配列表填充；构建改
+  tsc 类型检查 + esbuild 打包（MV3 SW 为 ESM、MV2/content 为经典脚本），MV3 审批等待保活。
+- 验证：Linux fmt/clippy -D warnings/test --workspace（core 68 + dispatch 8 + ffi 8 +
+  protocol 6）+ nsh test 22/22；Windows 本机构建 + 四处注册 + 打包 IPC 冒烟
+  （hello/status/锁定拒 get）；Android arm64 产物刷新 + assembleDebug + autofill lint；
+  Chrome 158 手测四步（保存审批/填充审批/拒绝/撤销+popup）全过；Firefox 115 ESR
+  手测填充/保存/锁定态过（传统版 `C:\Browsers\firefox\firefox_files`，临时附加件；
+  商店 MSIX 包不可用）。
+- 已接受限制见 threat-model「P11 浏览器扩展实现边界」：origin 自报不证明活动标签页；
+  管道不认证会话内单个进程；跨浏览器并发在单实例管道上串行。
+
+**结论**：P11 代码、自动化测试、构建链回归、双浏览器手测填充/保存/撤销全部通过；
+P11 验收完成，M4 达成。下一步 = P12（P8 剩余 Windows Hello 可并行补）。
+
 ## P12 同步（本地优先，端到端加密）
 
 **范围**：core 同步状态机 + 服务端（选型另议）+ 冲突展示态。
@@ -488,7 +514,7 @@ Windows CI 打包链含宿主注册产物；构建链回归。
 - [ ] P8 生物识别 + 平台密钥管理（Android ✓ 2026-12-01/02；Windows Hello 待办）
 - [x] P9 UniFFI 门面（2026-12-01）
 - [x] P10 Android Autofill 真实接入（代码/自动化/构建链/真机服务流程/可视化填充与保存 ✓ 2026-12-01/02）
-- [ ] P11 浏览器扩展 + Native Messaging
+- [x] P11 浏览器扩展 + Native Messaging（代码/自动化/构建链/Chrome+Firefox 手测 ✓ 2026-12-06）
 - [ ] P12 同步
 
 维护事项（可随任意阶段顺带）：CI actions 升级消除 Node.js 20 弃用警告；

@@ -206,10 +206,40 @@ core 清零；JVM 侧 `ByteArray` 用后填零。系统 autofill 弹窗/IME 中�
 `UnlockActivity` 窗口 `FLAG_SECURE`。授权开关与生物识别通道各自每进程随机 token
 防外部 ACTION_VIEW 注入。
 
+## P11 浏览器扩展实现边界（Windows）
+
+**链路**：扩展（Chromium MV3 / Firefox MV2）↔ Native Messaging 宿主
+（`pandex-native-host`，纯转发 stdio ↔ 命名管道）↔ 主应用（`src/ipc.rs` +
+`src/ipc_dispatch.rs`）。扩展不存库镜像/密钥/密码/notes；宿主不做任何安全决策，
+锁定态、浏览器开关、逐条审批全部在主应用。
+
+**管道**：`\\.\pipe\pandex-app-browser-v1-{logon_sid}`，SDDL 限当前登录 SID、
+拒远程客户端、单实例、1MB 帧上限。普通请求 3s 超时；get/save 审批请求 60s。
+
+**披露与写入**：
+- `query` 仅解锁态且「Browser filling」开关 On；只收 canonical http(s) origin，
+  只回域名匹配的 id/title/username。
+- `get`/`save` 进入待审批队列，vault 界面弹 Allow/Deny 确认卡；55s 未决自动拒
+  （早于管道/宿主 60s 超时，浏览器看到的是决定而非超时）。锁定、关闭开关、
+  浏览器挂断均自动拒；同一时刻只挂一条，后续请求直接拒。
+- Allow 的 `get` 只披露 username+password（notes 清零不外发）；Allow 的 `save`
+  按域名+用户名更新既有口令或新建条目。Deny 的 `save` 回 `saved{accepted:false}`，
+  不落盘。开关 Off 时一切数据请求回 `disabled`（会话可撤销，对齐 P10 授权门控）。
+
+**注册**：HKCU 每用户 manifest（Chrome/Chromium/Edge 用 `allowed_origins`，
+Firefox 用 `allowed_extensions`）；扩展 ID 固定——Chrome manifest `key` 钉住
+unpacked ID，Firefox `browser_specific_settings.gecko.id`。安装/卸载走
+`register-host.ps1`，无需管理员。
+
+**已接受的限制**：origin 由扩展自报，不证明请求来自活动标签页；管道不认证同一
+登录会话内的单个进程（与 P10 autofill 信任边界一致）；跨浏览器并发请求在单实例
+管道上串行，审批挂起期间另一浏览器的请求会超时回 `host_unavailable`。
+
 ## 信任边界
 
-主进程持有 VEK；autofill / 浏览器扩展经 UniFFI（P9）只拿按域名过滤、可撤销的条目
-快照，按需披露单条凭据；主密钥永不出主进程。
+主进程持有 VEK；autofill 经 UniFFI（P9）、浏览器扩展经 Native Messaging 命名
+管道 IPC（P11）只拿按域名过滤、可撤销的条目快照，按需披露单条凭据（浏览器侧
+逐条用户确认）；主密钥永不出主进程。
 
 ## P5/P6 实现边界
 

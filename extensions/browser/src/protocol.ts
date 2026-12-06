@@ -1,4 +1,5 @@
 export type EntrySummary = { id: string; title: string; username: string };
+export type EntryReveal = EntrySummary & { password: string };
 
 type Request =
   | { type: "hello"; client: string; version: number }
@@ -6,6 +7,14 @@ type Request =
   | { type: "query"; origin: string }
   | { type: "get"; id: string }
   | { type: "save"; origin: string; fields: string[] };
+
+export type Response =
+  | { type: "hello"; version: number }
+  | { type: "status"; locked: boolean }
+  | { type: "matches"; entries: EntrySummary[] }
+  | { type: "entry"; entry: EntryReveal }
+  | { type: "saved"; accepted: boolean }
+  | { type: "error"; code: string };
 
 export const PROTOCOL_VERSION = 1;
 

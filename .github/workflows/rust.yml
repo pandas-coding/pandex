@@ -69,6 +69,30 @@ jobs:
         run: nsh package --target windows --out .nsh/out
       - name: Build Windows Native Messaging host
         run: cargo build --release --locked -p pandex-native-host
+      - name: Stage browser host registration artifacts
+        shell: pwsh
+        run: |
+          $out = '.nsh/out/browser'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          Copy-Item 'target/release/pandex-native-host.exe' $out
+          Copy-Item 'crates/pandex-native-host/windows/*' $out
+      - name: Smoke test browser host registration
+        shell: pwsh
+        run: |
+          pwsh -ExecutionPolicy Bypass -File .nsh/out/browser/register-host.ps1
+          $roots = 'Google\Chrome', 'Chromium', 'Microsoft\Edge', 'Mozilla'
+          foreach ($root in $roots) {
+            $key = "HKCU:\Software\$root\NativeMessagingHosts\com.pandex.app.browser"
+            $manifestPath = (Get-ItemProperty -Path $key).'(default)'
+            if (-not (Test-Path $manifestPath)) { throw "Missing manifest for $root" }
+            $manifest = Get-Content $manifestPath -Raw | ConvertFrom-Json
+            if (-not (Test-Path $manifest.path)) { throw "Manifest exe path missing for $root" }
+          }
+          pwsh -ExecutionPolicy Bypass -File .nsh/out/browser/register-host.ps1 -Uninstall
+          foreach ($root in $roots) {
+            $key = "HKCU:\Software\$root\NativeMessagingHosts\com.pandex.app.browser"
+            if (Test-Path $key) { throw "Uninstall left $root registered" }
+          }
       - name: Smoke test Windows package and browser IPC
         timeout-minutes: 2
         shell: pwsh
@@ -138,3 +162,21 @@ jobs:
         run: npm ci && npm run build
       - name: Check browser manifests
         run: node -e "for (const file of ['manifest.chrome.json', 'manifest.firefox.json']) JSON.parse(require('fs').readFileSync(file))"
+      - name: Check pinned extension IDs match the host manifests
+        run: |
+          node -e "
+            const crypto = require('crypto');
+            const fs = require('fs');
+            const chrome = JSON.parse(fs.readFileSync('manifest.chrome.json'));
+            const firefox = JSON.parse(fs.readFileSync('manifest.firefox.json'));
+            const der = Buffer.from(chrome.key, 'base64');
+            const id = [...crypto.createHash('sha256').update(der).digest('hex').slice(0, 32)]
+              .map(c => String.fromCharCode(97 + parseInt(c, 16))).join('');
+            const hostChrome = JSON.parse(fs.readFileSync('../../crates/pandex-native-host/windows/com.pandex.app.browser.chrome.json'));
+            const hostFirefox = JSON.parse(fs.readFileSync('../../crates/pandex-native-host/windows/com.pandex.app.browser.firefox.json'));
+            if (!hostChrome.allowed_origins.includes('chrome-extension://' + id + '/'))
+              throw new Error('Chrome host manifest does not allow the pinned extension ID ' + id);
+            if (!hostFirefox.allowed_extensions.includes(firefox.browser_specific_settings.gecko.id))
+              throw new Error('Firefox host manifest does not allow the gecko add-on ID');
+            console.log('Pinned extension IDs OK:', id, firefox.browser_specific_settings.gecko.id);
+          "

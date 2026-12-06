@@ -1,11 +1,1 @@
-{
-  "manifest_version": 3,
-  "name": "Pandex",
-  "version": "0.1.0",
-  "description": "Pandex browser filling without storing vault secrets in the extension.",
-  "permissions": ["nativeMessaging", "activeTab", "storage"],
-  "host_permissions": ["<all_urls>"],
-  "background": { "service_worker": "dist/background.js", "type": "module" },
-  "action": { "default_popup": "popup.html" },
-  "content_scripts": [{ "matches": ["<all_urls>"], "js": ["dist/content.js"], "run_at": "document_idle" }]
-}
+{"manifest_version": 3, "name": "Pandex", "version": "0.1.0", "description": "Pandex browser filling without storing vault secrets in the extension.", "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAt1r+6OzFNDlHMR5EkozD/YajcZsi2bXpfPdLLN9JVQ+P9FLpebkHEHRwCvHM5BweR/ft73LHuTzNSzrU5XzjcDUde2TYL9TCZGWi88CYd6/ln/GRqq3hG5xU17Rr77Zdb6XJ66CA8kc9Jyy23ENfV6DJkw5U6Z4B5sV+NVCO5VbZiUc5MedOiFtyBZ4WsCNaxFNd5HEc99SZ+r1LQIIpiL9uI7QpBh/kMC1HhxnNmwl8R/m22fFWzIelP5GOu/IYUfg9kNPxgSqIuKf3tQxm16VkY81mHUKYA29Flxf6LDlBscnVaIornPqMWn3fUrvE4iXBdlT29hW3GIIjEow/7wIDAQAB", "permissions": ["nativeMessaging", "activeTab", "storage"], "host_permissions": ["<all_urls>"], "background": {"service_worker": "dist/background.chrome.js", "type": "module"}, "action": {"default_popup": "popup.html"}, "content_scripts": [{"matches": ["<all_urls>"], "js": ["dist/content.js"], "run_at": "document_idle"}]}

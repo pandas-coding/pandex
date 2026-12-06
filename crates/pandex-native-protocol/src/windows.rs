@@ -80,8 +80,8 @@ impl Endpoint {
         }
     }
 
-    pub async fn exchange(&self, request: &[u8]) -> io::Result<Vec<u8>> {
-        timeout(IO_TIMEOUT, async {
+    pub async fn exchange(&self, request: &[u8], wait: Duration) -> io::Result<Vec<u8>> {
+        timeout(wait, async {
             let mut pipe = loop {
                 match ClientOptions::new().open(&self.name) {
                     Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {

@@ -1,0 +1,21 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Pandex e2e login</title>
+<style>
+body{font:16px system-ui;max-width:320px;margin:48px auto}
+input,button{display:block;width:100%;margin:8px 0;padding:10px;font:16px system-ui;box-sizing:border-box}
+#result{color:#6d4aff;font-weight:600}
+</style>
+<h1>e2e login</h1>
+<form id="login">
+  <input name="username" type="text" placeholder="Username" autocomplete="username">
+  <input name="password" type="password" placeholder="Password" autocomplete="current-password">
+  <button type="submit">Sign in</button>
+</form>
+<div id="result"></div>
+<script>
+document.getElementById("login").addEventListener("submit", (event) => {
+  event.preventDefault();
+  document.getElementById("result").textContent = "submitted";
+});
+</script>

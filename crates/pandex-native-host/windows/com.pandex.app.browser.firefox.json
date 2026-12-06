@@ -1,0 +1,1 @@
+{"name": "com.pandex.app.browser", "description": "Pandex browser bridge", "path": "{HOST_PATH}", "type": "stdio", "allowed_extensions": ["pandex-browser@pandex.app"]}

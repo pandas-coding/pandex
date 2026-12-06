@@ -22,3 +22,6 @@ Thumbs.db
 
 # pi / gsd tooling
 .pi/
+
+# qwen code tooling
+.qwen/
