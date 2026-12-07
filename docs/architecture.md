@@ -36,6 +36,8 @@ core 暴露两层 API：
   见 [threat-model.md](threat-model.md)。
 - ~~密码库文件格式、存储方式~~：已于 P6 定稿，见 [threat-model.md](threat-model.md)
   「库文件格式」；备份与迁移机制仍待定。
-- 本地优先与同步的范围、冲突解决策略。
+- ~~本地优先与同步的范围、冲突解决策略~~：已于 P12 立项定稿（2026-12-07），
+  见 [p12-sync.md](p12-sync.md)——整库加密 blob + 客户端条目级 LWW/tombstone、
+  能力式 vault_id + 同步令牌、自托管 axum 最小存储 API。
 - 各平台最低支持版本（Android API level、Windows 版本）、NSH 版本锁定与升级评审流程。
 - 开源许可证与发布签名方案。

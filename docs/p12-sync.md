@@ -1,0 +1,169 @@
+# P12 同步立项细化（本地优先，端到端加密）
+
+状态：**2026-12-07 立项定稿**（四项决策经用户确认），实现未开工。
+边界来源：[roadmap.md](roadmap.md) P12 小节；威胁模型评审见
+[threat-model.md](threat-model.md)「P12 同步信任边界」。
+
+## 决策摘要
+
+| 决策点 | 结论 |
+| --- | --- |
+| 同步单位 | **整库加密 blob + 客户端条目级合并**（服务器零条目元数据） |
+| 账号/认证 | **能力式 vault_id + 随机同步令牌**（服务器零知识，只存令牌哈希） |
+| 服务端 | **自托管 axum 最小存储 API**（新 crate `pandex-sync-server`） |
+| 双设备手测 | **BVL-AN16 + 第二台 Android（真机/模拟器）** |
+| 冲突策略 | 条目级 last-write-wins + tombstone（roadmap 既定起步） |
+| 状态归属 | 同步状态（进度/错误/冲突）全部进 `Snapshot`，app 薄壳只渲染 |
+
+## 目标与非目标
+
+**目标**：同一密码库的多设备同步（Android 优先）；本地优先——离线可用，
+变更永远先本地落盘，同步是机会性的；服务器只见密文；主密码仍是唯一解密
+根源与最终恢复手段。
+
+**非目标（本阶段不做）**：实时推送/长连接；多用户共享；附件同步；
+生物识别 wrap 同步（设备本地，P8 边界不变）；两个独立库的合并（配对只允许
+空本地库）；历史版本/回滚 UI；tombstone GC（先全量保留，KB 级）；
+Windows 专项投入（保持不破坏即可）。
+
+## 数据格式：PANDEX v2
+
+- v1 内容明文 = `Vec<Entry>`；**v2 内容明文 = `{ entries, tombstones }`**
+  （serde_json）。头部布局不变，`version = 2`；内容 AAD 域分隔升级为
+  `pandex-vault-content-v2`（头部整体绑定为 AAD 的语义不变）。
+- `Tombstone { id, deleted_at }`：`id` 为被删条目 id，`deleted_at` unix 秒。
+  `delete_entry` 改为写 tombstone（条目本体照旧 zeroize）。
+- **迁移**：读 v1 兼容（解锁解析 v1 → tombstones 为空）；首次 persist 写 v2。
+  单向升级：旧版 app 读 v2 → `Corrupt`（记录在案，与既有版本语义一致）。
+- **LWW 依据**：`Entry.updated_at`（已有）；tombstone 与条目冲突按
+  `deleted_at` vs `updated_at` 比时间，新者胜（删后改 → 复活；改后删 → 删除）。
+- **时钟与平局**：wall-clock LWW；同秒平局按 `device_id`（启用同步时每设备
+  生成随机 id，存同步配置）确定性裁决。设备间时钟偏移是已接受限制，
+  不引入 HLC；记录于 threat-model。
+- 条目 id 已是随机 128-bit hex（core 生成），跨设备无碰撞问题。
+
+## 同步配置与本地持久化
+
+- **`sync.json`**（与库文件同目录，0600，原子写）：
+  `{ server_url, vault_id, token, device_id, last_synced_version, last_pushed_hash }`。
+  由 core 经**第二个注入存储**读写（复用 `VaultStore` 接口，指向 sync.json；
+  core 不命名平台路径，沿用 P6 模式）。
+- 锁定态可读配置（UI 显示「已配置同步」与上次结果）；**锁定态不发任何
+  网络请求**——同步只在解锁态运行（合并需要 VEK）。
+- token 明文落盘 0600 是已接受限制：它只是能力凭证，换取的仍是密文；
+  本地恶意应用拿到也只能取/传密文，AEAD + 版本单调防篡改/回滚（见
+  threat-model）。备选「token 用 VEK 包裹入库内」被否：锁定态不可读、
+  配对流程复杂化。
+- **待推送判定**：当前库镜像哈希 ≠ `last_pushed_hash` 即有待推送变更
+  （崩溃安全，不依赖内存 dirty 标志）。
+- autofill 进程**不参与同步**（P10 信任边界不变：经 provider 取镜像）；
+  其直写的新条目由主进程下次解锁/同步时经最新镜像自然纳入合并。
+
+## core 同步状态机（headless 可测）
+
+沿用两条既有架构模式：**注入接口**（同 `VaultStore`）与**调用方注入时间**
+（同 P7），core 不含网络代码、不读系统时钟做决策。
+
+- `SyncTransport` trait（app 层实现 HTTP，core 只消费）：
+  - `fetch(vault_id, token) -> Option<(version, blob)>`
+  - `push(vault_id, token, if_match_version, blob) -> Ok(new_version) | Conflict(current_version)`
+  - `rotate_token(vault_id, old_token, new_token_hash)`
+  - 错误统一 plain enum（Network/Auth/Server/…），FFI 可描述。
+- 状态（plain struct，进 `Snapshot.sync`）：
+  `Unconfigured / Idle { last_synced_at, version } / Syncing { phase: Pull | Merge | Push } /
+  Error { kind, retry_at }`；附 `pending`（有待推送变更）、`conflicts`
+  （最近一次合并自动解决的冲突数）。冲突明细经单独命令披露
+  （`ConflictNote { entry_id, kind: EditEdit | EditDelete, winner, at }`），
+  UI 只渲染「N 处冲突已按 LWW 自动解决」+ 可选明细。
+- 错误 kind：`Network / Auth（令牌失效→提示重新配对）/ RemoteInvalid
+  （远端 AEAD 失败或 VEK 不符→拒绝合并、不覆盖本地）/ Rollback /
+  Server / Conflict（重试耗尽）`。
+- **单轮流程**：pull → 远端版本更高则解密远端内容（用本地 VEK——内容
+  AEAD 在 VEK 下，与远端 WrappedVek 无关）→ `merge(local, remote)` 纯函数
+  LWW + tombstone → 本地 persist（本地优先）→ push（CAS）；
+  `Conflict` → 重新 pull-merge-push， bounded 重试（3 次）后转 Error 待下次 tick。
+- **WrappedVek 传播**：远端版本更新时采纳远端 WrappedVek（改主密码只重
+  包裹 VEK，P5 既定）；VEK 不变，数据永不因改密丢失。本地生物识别 wrap
+  不受影响（包裹的是同一 VEK）。
+- **回滚防护**：客户端 pin `last_synced_version` 单调不减；服务器返回更低
+  版本 → 拒绝并报 `Rollback`（防恶意/故障服务器回滚）。
+- **触发**：手动「立即同步」+ 解锁后自动 + 解锁态周期 tick（默认 60s，
+  实现期可调）+ 本地变更后 debounce。全部由 app 以注入时间驱动
+  `sync_tick(now)`，core 判定是否到期与退避（指数退避，离线不打扰本地使用）。
+- 门面（P9）：autofill 不同步，首批不暴露同步命令；`Snapshot.sync` 是否
+  进 FFI 快照实现期定（默认只读字段，无安全决策外泄）。
+
+## 服务端：`crates/pandex-sync-server`（axum）
+
+最小不透明 blob 存储，无数据库：每库一个 blob 文件 + 元数据
+（version、token_hash），原子写（沿用 temp + rename 语义）。
+
+| 端点 | 语义 |
+| --- | --- |
+| `GET /v1/vaults/{vault_id}` | bearer 认证；200 `{ version, blob }`；404 未初始化 |
+| `PUT /v1/vaults/{vault_id}` | body = blob，`If-Match: <version>`（0 = 创建）；200 `{ new_version }`；409 `{ current_version }`；413 超限 |
+| `POST /v1/vaults/{vault_id}/rotate-token` | 旧令牌认证，body = 新令牌哈希；轮换后旧令牌立即失效 |
+| `DELETE /v1/vaults/{vault_id}` | 认证后删库（撤销/测试用） |
+
+- **认证**：`Authorization: Bearer <token>`；token 为 256-bit 随机高熵值，
+  服务器存 **SHA-256(token)**（高熵无需内存硬化），常数时间比较。
+  `vault_id` = 128-bit 随机 hex，资源标识（不可猜测，非秘密）。
+- **限制**：blob ≤ 16 MiB（防御性上限，密码库实际 KB 级）；每库简单令牌桶
+  限流；请求体上限；日志最小化（vault_id、状态码，不记内容与令牌）。
+- **版本单调**：CAS 保证 version 只增不减，配合客户端 pin 防回滚。
+- **部署**：单二进制 + 数据目录；文档覆盖 ① WSL 本机/LAN（双 Android 手测）
+  ② VPS + 反向代理 TLS（Caddy/nginx）+ systemd。公网必须 HTTPS；客户端
+  允许 `http://`（LAN 手测）但 UI 警示「传输未加密」——内容仍端到端加密，
+  风险限于令牌可被嗅探（见 threat-model）。
+- HTTP 客户端（app 层 transport 实现）：约束 = 纯 Rust + rustls、阻塞式 +
+  后台线程（P8 Windows 生物识别线程同款模式，core/app 不引入异步运行时）、
+  Android 交叉编译友好；候选 ureq，实现期验证版本与依赖。
+
+## 配对 / 撤销 / 改密流程
+
+- **首设备启用**（已有库）：设置 → 启用同步 → core 生成 vault_id + token →
+  `PUT`（If-Match: 0）上传当前 blob → 写 sync.json。UI 提供可复制的
+  配对串（URL + vault_id + token；QR 码为后续可选）。
+- **第二设备恢复**（空本地库）：输入 URL + vault_id + token → `GET` blob →
+  `Core::restore_from_sync(bytes)`（结构校验 + 原子落盘，保持锁定）→
+  主密码解锁 → 写 sync.json。本地已有库时拒绝恢复（`VaultExists`）；
+  已有库的设备走「启用同步」上传路径。
+- **撤销/设备丢失**：轮换令牌（其余设备 Auth 失败 → 提示重新配对）；
+  或 DELETE 删库。无服务端账号体系，撤销即能力失效。
+- **改主密码**：重包裹 VEK → persist → 下次同步传播新 WrappedVek；
+  其他设备合并后采纳。并发改密以 blob 版本 LWW（输家旧密码失效，须用
+  赢家新密码）；VEK 不变、数据不丢。文档建议改密单设备操作后同步。
+
+## 切片划分（每片独立可回归）
+
+1. **格式 v2 + tombstone + 合并纯逻辑**（core）：Tombstone 模型、v1→v2
+   迁移、delete 写 tombstone、`merge()` LWW + 冲突报告。测试：双端编辑、
+   删/改冲突、同秒平局、tombstone 复活边界、v1 兼容读。
+2. **同步状态机 + SyncTransport 注入**（core）：SyncState/Snapshot.sync、
+   sync_tick、pull-merge-push-CAS-重试、回滚防护、远端 VEK 不符拒绝、
+   WrappedVek 采纳。mock transport 测试：离线/冲突/重试/回滚/Auth 失败。
+3. **服务端 crate + 部署文档**：axum API + 令牌认证 + CAS + 限制；
+   集成测试（真实 HTTP 回环）；部署文档 LAN + VPS/TLS 可复现。
+4. **app 接线 + 双 Android 手测**：同步设置 UI（启用/配对/轮换/状态行/
+   冲突展示）、HTTP transport、恢复流程；BVL-AN16 + 第二台 Android
+   端到端验收。
+
+## 验收（对齐 roadmap）
+
+1. core 同步状态机测试（离线/冲突/重试 + 回滚/篡改/迁移）全绿；
+   `cargo fmt/clippy -D warnings/test --workspace` + `nsh test`。
+2. 双设备端到端手测：双向增/改/删、离线变更补传、并发冲突 LWW 展示、
+   令牌轮换撤销、改主密码传播、重启后生物识别与同步互不干扰。
+3. 服务端部署文档（LAN + VPS/TLS）可复现。
+4. 构建链回归：Android 本地 + 真机、Windows CI（保持不破坏）。
+
+## 风险与待验证项
+
+- **第二台 Android 可用性**：手测前确认真机或模拟器（模拟器可落 Windows
+  宿主机，adb 经网络接 WSL，沿用现有调试链路）。
+- **WSL LAN 组网**：服务器跑 WSL 时真机访问路径（Windows 宿主机端口转发
+  netsh portproxy / WSL mirrored networking）需手测前验证。
+- **HTTP 客户端依赖**：ureq + rustls 的 Android 交叉编译与 Cargo.lock
+  影响实现期验证（约束见上）。
+- **时钟偏移 LWW 误判**：已接受限制（同秒 device_id 平局裁决兜底）。
+- **全量上传带宽**：密码库 KB 级，非问题；16 MiB 上限防御异常膨胀。
