@@ -17,12 +17,16 @@ mod sync;
 
 pub use model::{Entry, EntryDraft, EntrySummary, Tombstone, VaultContent};
 pub use storage::{FileStore, MemoryStore, VaultStore};
-pub use sync::{ConflictKind, ConflictNote, MergeResult, Side, merge};
+pub use sync::{
+    ConflictKind, ConflictNote, MergeResult, Side, SyncAction, SyncErrorKind, SyncFetchResult,
+    SyncPairing, SyncPhase, SyncPushResult, SyncSnapshot, SyncState, merge,
+};
 
 use zeroize::{Zeroize, Zeroizing};
 
 use crypto::{NONCE_LEN, SALT_LEN, VEK_LEN};
 use format::{TAG_LEN, VERSION, VaultImage};
+use sync::SyncEngine;
 
 /// Argon2id parameters, stored alongside the wrapped VEK so they can be tuned
 /// later without breaking existing vaults.
@@ -120,6 +124,9 @@ pub struct Snapshot {
     /// unlock). The core never probes hardware itself; the host injects this
     /// via [`Core::set_platform_unlock_available`].
     pub platform_unlock_available: bool,
+    /// The sync projection (P12): configuration, progress, errors and the
+    /// last merge's conflict count. The shell only renders it.
+    pub sync: SyncSnapshot,
 }
 
 struct Unlocked {
@@ -146,6 +153,8 @@ pub struct Core {
     /// Host-reported platform-key unlock availability (P8); see
     /// [`Snapshot::platform_unlock_available`].
     platform_unlock_available: bool,
+    /// The sync state machine (P12); see [`Core::sync_tick`].
+    sync: SyncEngine,
 }
 
 impl Core {
@@ -161,6 +170,7 @@ impl Core {
             last_activity: None,
             backgrounded_at: None,
             platform_unlock_available: false,
+            sync: SyncEngine::default(),
         })
     }
 
@@ -179,6 +189,7 @@ impl Core {
             last_activity: None,
             backgrounded_at: None,
             platform_unlock_available: false,
+            sync: SyncEngine::default(),
         })
     }
 
@@ -373,6 +384,8 @@ impl Core {
         }
         self.last_activity = None;
         self.backgrounded_at = None;
+        // A sync round cannot continue while locked; late results are ignored.
+        self.sync.abort_round();
     }
 
     /// Enter the unlocked state with a fresh activity timeline: the first
@@ -382,6 +395,8 @@ impl Core {
         self.unlocked = Some(unlocked);
         self.last_activity = None;
         self.backgrounded_at = None;
+        // Sync soon after unlocking (P12 trigger).
+        self.sync.next_sync_at = 0;
     }
 
     pub fn snapshot(&self) -> Snapshot {
@@ -392,6 +407,7 @@ impl Core {
                 summary: None,
                 item_count: 0,
                 platform_unlock_available: self.platform_unlock_available,
+                sync: self.sync_snapshot(),
             },
             Some(unlocked) => Snapshot {
                 has_vault: true,
@@ -399,6 +415,7 @@ impl Core {
                 summary: Some("Vault".to_owned()),
                 item_count: unlocked.entries.len(),
                 platform_unlock_available: self.platform_unlock_available,
+                sync: self.sync_snapshot(),
             },
         }
     }
@@ -700,7 +717,9 @@ fn unix_secs() -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Core, Entry, EntryDraft, EntrySummary, Error, KdfParams, Snapshot};
+    use super::{
+        Core, Entry, EntryDraft, EntrySummary, Error, KdfParams, Snapshot, SyncSnapshot, SyncState,
+    };
     use crate::crypto;
     use crate::storage::{FileStore, MemoryStore};
     use zeroize::{Zeroize, Zeroizing};
@@ -748,6 +767,15 @@ mod tests {
                 summary: None,
                 item_count: 0,
                 platform_unlock_available: false,
+                sync: SyncSnapshot {
+                    configured: false,
+                    state: SyncState::Idle,
+                    phase: None,
+                    pending: false,
+                    last_synced_at: None,
+                    last_error: None,
+                    conflicts: 0,
+                },
             }
         );
         assert!(core.entries().is_empty());

@@ -567,7 +567,19 @@ ffi 8 / app 16 / protocol 6）、`nsh test` ✓ 30/30。提交 `939c80b` 经用�
 同意推送 github/main（连同立项文档 `eacfd7a`，远程哈希核对一致）；CI run
 [47859062030](https://github.com/pandas-coding/pandex/actions/runs/47859062030)
 三 job 全绿（check 3m25s / browser-extension 22s / windows-package 5m24s，
-无新增依赖、缓存命中）。切片②–④ 未开工。
+无新增依赖、缓存命中）；回写提交 `edd04a1` 的 CI run 47860646641 亦三 job
+全绿。**切片② 完成（2026-12-07）**：同步状态机 + **动作/结果运输接缝**
+（立项稿 SyncTransport trait 注入的实现细化：core 发 `SyncAction`，app
+后台线程执行 HTTP 后喂回结果，P8 生物识别线程同款；core 零网络代码）。
+SyncConfig（sync.json 经第二注入存储）、enable/pair/disable、
+sync_tick/sync_fetched/sync_pushed、pull-merge-push-CAS bounded 3 次重试、
+回滚 pin、远端 VEK 不符拒绝、WrappedVek 采纳、干净 pull 原样采纳远端
+blob（无冗余 push）、SHA-256 待推送判定（sha2 已在锁内，+1 依赖边）、
+指数退避 30s×2 上限 300s、周期 60s、锁定态不发网络（例外：配对恢复
+fetch）、`Snapshot.sync` + `sync_conflicts()`。验证：fmt ✓、clippy
+--workspace --all-targets --locked -D warnings ✓、test ✓（core 105 =
+86 + 19 新增 / ffi 8 / app 16 / protocol 6）、nsh test 30/30 ✓。
+切片③④ 未开工。
 
 ---
 

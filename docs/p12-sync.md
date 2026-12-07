@@ -1,7 +1,8 @@
 # P12 同步立项细化（本地优先，端到端加密）
 
-状态：**2026-12-07 立项定稿**（四项决策经用户确认）；**切片① 完成**
-（格式 v2 + tombstone + merge 纯逻辑），切片②–④ 未开工。
+状态：**2026-12-07 立项定稿**（四项决策经用户确认）；**切片①② 完成**
+（格式 v2 + tombstone + merge；同步状态机 + 动作/结果运输接缝），
+切片③④ 未开工。
 边界来源：[roadmap.md](roadmap.md) P12 小节；威胁模型评审见
 [threat-model.md](threat-model.md)「P12 同步信任边界」。
 
@@ -51,8 +52,9 @@ Windows 专项投入（保持不破坏即可）。
   `{ server_url, vault_id, token, last_synced_version, last_pushed_hash }`。
   由 core 经**第二个注入存储**读写（复用 `VaultStore` 接口，指向 sync.json；
   core 不命名平台路径，沿用 P6 模式）。
-- 锁定态可读配置（UI 显示「已配置同步」与上次结果）；**锁定态不发任何
-  网络请求**——同步只在解锁态运行（合并需要 VEK）。
+- 锁定态可读配置（UI 显示「已配置同步」与上次结果）；**锁定态且有库时
+  不发任何网络请求**——同步合并只在解锁态运行（需要 VEK）。唯一例外：
+  已配对但本地无库的设备可 Fetch 下载密文恢复（保持锁定，恢复后主密码解锁）。
 - token 明文落盘 0600 是已接受限制：它只是能力凭证，换取的仍是密文；
   本地恶意应用拿到也只能取/传密文，AEAD + 版本单调防篡改/回滚（见
   threat-model）。备选「token 用 VEK 包裹入库内」被否：锁定态不可读、
@@ -62,39 +64,50 @@ Windows 专项投入（保持不破坏即可）。
 - autofill 进程**不参与同步**（P10 信任边界不变：经 provider 取镜像）；
   其直写的新条目由主进程下次解锁/同步时经最新镜像自然纳入合并。
 
-## core 同步状态机（headless 可测）
+## core 同步状态机（headless 可测，切片② 已实现）
 
-沿用两条既有架构模式：**注入接口**（同 `VaultStore`）与**调用方注入时间**
-（同 P7），core 不含网络代码、不读系统时钟做决策。
+沿用既有架构模式：**调用方驱动**与**调用方注入时间**（同 P7），core 不含
+网络代码、不读系统时钟做决策。
 
-- `SyncTransport` trait（app 层实现 HTTP，core 只消费）：
-  - `fetch(vault_id, token) -> Option<(version, blob)>`
-  - `push(vault_id, token, if_match_version, blob) -> Ok(new_version) | Conflict(current_version)`
-  - `rotate_token(vault_id, old_token, new_token_hash)`
-  - 错误统一 plain enum（Network/Auth/Server/…），FFI 可描述。
-- 状态（plain struct，进 `Snapshot.sync`）：
-  `Unconfigured / Idle { last_synced_at, version } / Syncing { phase: Pull | Merge | Push } /
-  Error { kind, retry_at }`；附 `pending`（有待推送变更）、`conflicts`
-  （最近一次合并自动解决的冲突数）。冲突明细经单独命令披露
+- **运输接缝 = 动作/结果命令环**（对立项稿「SyncTransport trait 注入」的
+  实现细化）：VaultStore 式直调成立的前提是本地 I/O 快；网络慢且 core 由
+  UI 薄壳单线程持有，trait 直调会阻塞 UI 或迫使 `Mutex<Core>` 重构。改为
+  P8 生物识别后台线程同款模式：core 发出 `SyncAction`（`Fetch`/`Push`，
+  自带 server_url/vault_id/token/if_match/blob），app 后台线程执行 HTTP 后
+  把 `SyncFetchResult`/`SyncPushResult` 喂回 core 推进状态机。全部 plain
+  enum，FFI 可描述；mock transport = 直接注入结果，headless 可测。
+  rotate-token 动作随切片③/④ 服务端落地时补。
+- 状态（plain struct，进 `Snapshot.sync`）：`SyncSnapshot { configured,
+  state: Idle | Syncing | Error, phase: Pull | Push, pending, last_synced_at,
+  last_error, conflicts }`。冲突明细经 `sync_conflicts()` 披露
   （`ConflictNote { entry_id, kind: EditEdit | EditDelete, winner, at }`），
   UI 只渲染「N 处冲突已按 LWW 自动解决」+ 可选明细。
-- 错误 kind：`Network / Auth（令牌失效→提示重新配对）/ RemoteInvalid
-  （远端 AEAD 失败或 VEK 不符→拒绝合并、不覆盖本地）/ Rollback /
-  Server / Conflict（重试耗尽）`。
-- **单轮流程**：pull → 远端版本更高则解密远端内容（用本地 VEK——内容
-  AEAD 在 VEK 下，与远端 WrappedVek 无关）→ `merge(local, remote)` 纯函数
-  LWW + tombstone → 本地 persist（本地优先）→ push（CAS）；
-  `Conflict` → 重新 pull-merge-push， bounded 重试（3 次）后转 Error 待下次 tick。
-- **WrappedVek 传播**：远端版本更新时采纳远端 WrappedVek（改主密码只重
-  包裹 VEK，P5 既定）；VEK 不变，数据永不因改密丢失。本地生物识别 wrap
+- 错误 kind：`Network / Auth（令牌失效→提示重新配对）/ Server / Rollback /
+  RemoteInvalid（远端结构损坏或 AEAD 失败/VEK 不符→拒绝合并、不覆盖本地）/
+  Conflict（CAS 重试耗尽）/ NotFound（已配对但服务器无库且本地为空）/
+  Storage（本地写失败）`。Network/Server/Conflict/Storage 自动重试
+  （指数退避 30s×2、上限 300s、成功即重置）；其余不自动重试，等用户动作
+  （`sync_now()` 手动同步始终放行）。
+- **单轮流程**：`sync_tick(now)` 发 Fetch → `sync_fetched(now, result)`：
+  NotFound 且本地有库 → Push(if_match=0) 创建；远端版本更高 → 用本地 VEK
+  解密远端内容（内容 AEAD 在 VEK 下，与远端 wrap 无关）→ `merge()` →
+  合并结果 == 远端内容时**原样采纳远端 blob**（含 wrap，不重加密、无冗余
+  push）；否则以远端 WrappedVek persist 合并结果（本地优先）→
+  Push(if_match=远端版本)。`sync_pushed`：Ok → 提交版本 + 镜像哈希；
+  Conflict → 重新 pull-merge-push，bounded 3 次后转 Error。
+- **待推送判定**：当前镜像 SHA-256 ≠ 配置 `last_pushed_hash`（崩溃安全，
+  从实际落盘字节计算，不依赖内存标志）。sha2 已在 Cargo.lock（nsh 引入），
+  仅 +1 依赖边、无新包。
+- **WrappedVek 传播**：远端版本更新时采纳远端 wrap（改主密码只重包裹
+  VEK，P5 既定）；VEK 不变，数据永不因改密丢失。本地生物识别 wrap
   不受影响（包裹的是同一 VEK）。
-- **回滚防护**：客户端 pin `last_synced_version` 单调不减；服务器返回更低
-  版本 → 拒绝并报 `Rollback`（防恶意/故障服务器回滚）。
-- **触发**：手动「立即同步」+ 解锁后自动 + 解锁态周期 tick（默认 60s，
-  实现期可调）+ 本地变更后 debounce。全部由 app 以注入时间驱动
-  `sync_tick(now)`，core 判定是否到期与退避（指数退避，离线不打扰本地使用）。
-- 门面（P9）：autofill 不同步，首批不暴露同步命令；`Snapshot.sync` 是否
-  进 FFI 快照实现期定（默认只读字段，无安全决策外泄）。
+- **回滚防护**：pin `last_synced_version` 单调不减；fetch offer 或 CAS
+  current_version 低于 pin → `Rollback`。
+- **触发**：手动 `sync_now()` + 解锁后自动（next_sync_at=0）+ 解锁态周期
+  60s + pending 即同步。**锁定态且有库不发网络**；唯一例外见上（配对恢复
+  fetch）。回合中自动锁定即中止回合，迟到结果忽略，解锁后新回合。
+- 门面（P9）：autofill 不同步，不暴露同步命令；`Snapshot.sync` 暂不进
+  FFI 快照（VaultSnapshot 字段不变）。
 
 ## 服务端：`crates/pandex-sync-server`（axum）
 
