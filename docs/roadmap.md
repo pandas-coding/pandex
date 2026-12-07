@@ -346,10 +346,13 @@ P8 剩余 = Windows Hello（手测项）。
 - Windows 门控代码交叉 type-check：biometric.rs 经 scratch crate（仅
   windows/pollster/zeroize 依赖，绕开 onig_sys 阻塞）`cargo check --target
   x86_64-pc-windows-msvc --all-targets` ✓。
-- **受阻项**：薄壳接线的 Windows 编译验证与真 Hello 手测未完成——WSL
-  宿主机互操作异常（除 tasklist 外 Windows 进程启动挂起），原生构建路径
-  暂不可用；完整交叉构建仍受 onig_sys 阻塞。待环境恢复后补 Windows
-  本机 clippy/build + 手测（启用/解锁/禁用/重启 rearm，对齐 Android 验收）。
+- Windows CI（run 47838363768，`db4165e`，2026-12-07）：check 1m57s +
+  browser-extension + windows-package 34m49s **三 job 全绿**——接线的首次
+  Windows 编译、打包、注册/IPC 冒烟通过。本地 WSL 宿主机互操作异常
+  （除 tasklist 外 Windows 进程启动挂起），经用户确认以 CI 代首次
+  Windows 编译验证；完整交叉构建仍受 onig_sys 阻塞。
+- **待办**：真 Hello 手测（启用/解锁/禁用/重启 rearm，对齐 Android 验收），
+  待 WSL interop 恢复后走宿主机原生构建。
 
 ## P9 UniFFI C-ABI 门面
 
