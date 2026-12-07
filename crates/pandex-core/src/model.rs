@@ -54,3 +54,23 @@ pub struct EntryDraft {
     pub urls: Vec<String>,
     pub notes: String,
 }
+
+/// A deletion record (P12 sync): keeps the id of a removed entry and the
+/// deletion time so a merge never resurrects it against an older edit.
+/// Carries no sensitive content.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize, Zeroize)]
+pub struct Tombstone {
+    pub id: String,
+    /// Unix seconds, set by the core when the entry is deleted.
+    pub deleted_at: u64,
+}
+
+/// The decrypted vault content (PANDEX v2): entries plus deletion records.
+/// v1 images carry only the entry list and deserialize with empty tombstones.
+/// Invariant: an id appears at most once across `entries` and `tombstones`
+/// (the merge keeps only the last-write-wins representation per id).
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, Zeroize)]
+pub struct VaultContent {
+    pub entries: Vec<Entry>,
+    pub tombstones: Vec<Tombstone>,
+}

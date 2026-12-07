@@ -64,6 +64,9 @@ content_ct_len u32 | content_ct[...]  (条目集 serde_json 经 VEK 加密)
 - 内容密文 = XChaCha20-Poly1305(VEK, serde_json(`Vec<Entry>`))，**头部整体绑定为
   AAD**（域分隔 `pandex-vault-content-v1` || 头部字节）：改头部或密文任一字节都使
   tag 校验失败 → `InvalidPassword`。结构损坏（magic/version/长度不一致）→ `Corrupt`。
+- **P12 起（切片① 已实现）**：写入恒为 v2——内容明文 = `{ entries, tombstones }`，
+  AAD 域 `pandex-vault-content-v2`；v1 读兼容（tombstones 视为空），首次写入
+  单向迁移到 v2（旧版读 v2 → `Corrupt`）。见 [p12-sync.md](p12-sync.md)。
 - 条目模型 `Entry { id, title, username, password, urls, notes, created_at,
   updated_at }`，全部 owned、可 serde。列表 API 只给 `EntrySummary`（id/title/
   username），取单条明文走单独命令 `Core::entry(id)`（解锁态、按需披露，为
@@ -299,8 +302,9 @@ unpacked ID，Firefox `browser_specific_settings.gecko.id`。安装/卸载走
 - **本地**：`sync.json` 0600 明文令牌（与库文件同保护级别，令牌只换取
   密文）；锁定态不同步、不发网络请求；同步只在解锁态、主进程内运行，
   VEK 永不出主进程（autofill 不参与同步，P10 边界不变）。
-- **冲突与时钟**：条目级 LWW + tombstone，wall-clock 比较、同秒按
-  device_id 确定性平局。设备时钟偏移可能误判新旧——已接受限制，不引入
+- **冲突与时钟**：条目级 LWW + tombstone，wall-clock 比较；同秒平局按记录
+  字段固定全序确定性裁决（双向收敛，不依赖写入者身份元数据），条目对
+  tombstone 同秒删除胜出。设备时钟偏移可能误判新旧——已接受限制，不引入
   HLC。改主密码经 blob 版本 LWW 传播 WrappedVek；VEK 不变，数据不丢。
 - **非目标不变**：已被完全控制的设备、侧信道、恶意 OS 内核；服务器 DoS
   不防（可用性不在机密性目标内）。

@@ -1,6 +1,7 @@
 # P12 同步立项细化（本地优先，端到端加密）
 
-状态：**2026-12-07 立项定稿**（四项决策经用户确认），实现未开工。
+状态：**2026-12-07 立项定稿**（四项决策经用户确认）；**切片① 完成**
+（格式 v2 + tombstone + merge 纯逻辑），切片②–④ 未开工。
 边界来源：[roadmap.md](roadmap.md) P12 小节；威胁模型评审见
 [threat-model.md](threat-model.md)「P12 同步信任边界」。
 
@@ -37,15 +38,17 @@ Windows 专项投入（保持不破坏即可）。
   单向升级：旧版 app 读 v2 → `Corrupt`（记录在案，与既有版本语义一致）。
 - **LWW 依据**：`Entry.updated_at`（已有）；tombstone 与条目冲突按
   `deleted_at` vs `updated_at` 比时间，新者胜（删后改 → 复活；改后删 → 删除）。
-- **时钟与平局**：wall-clock LWW；同秒平局按 `device_id`（启用同步时每设备
-  生成随机 id，存同步配置）确定性裁决。设备间时钟偏移是已接受限制，
-  不引入 HLC；记录于 threat-model。
+- **时钟与平局**（切片①实现细化）：wall-clock LWW；同秒平局按**记录字段的
+  固定全序比较**确定性裁决（title/username/password/urls/notes/created_at
+  逐项比较，双向收敛）。不用 device_id：远端 blob 不携带记录级写入者身份，
+  信封级 id 会使两设备对同一平局裁决不一致。条目对 tombstone 同秒时
+  **删除胜出**。设备间时钟偏移是已接受限制，不引入 HLC；记录于 threat-model。
 - 条目 id 已是随机 128-bit hex（core 生成），跨设备无碰撞问题。
 
 ## 同步配置与本地持久化
 
 - **`sync.json`**（与库文件同目录，0600，原子写）：
-  `{ server_url, vault_id, token, device_id, last_synced_version, last_pushed_hash }`。
+  `{ server_url, vault_id, token, last_synced_version, last_pushed_hash }`。
   由 core 经**第二个注入存储**读写（复用 `VaultStore` 接口，指向 sync.json；
   core 不命名平台路径，沿用 P6 模式）。
 - 锁定态可读配置（UI 显示「已配置同步」与上次结果）；**锁定态不发任何

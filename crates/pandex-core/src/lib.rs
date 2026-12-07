@@ -13,14 +13,16 @@ mod crypto;
 mod format;
 mod model;
 pub mod storage;
+mod sync;
 
-pub use model::{Entry, EntryDraft, EntrySummary};
+pub use model::{Entry, EntryDraft, EntrySummary, Tombstone, VaultContent};
 pub use storage::{FileStore, MemoryStore, VaultStore};
+pub use sync::{ConflictKind, ConflictNote, MergeResult, Side, merge};
 
 use zeroize::{Zeroize, Zeroizing};
 
 use crypto::{NONCE_LEN, SALT_LEN, VEK_LEN};
-use format::{TAG_LEN, VaultImage};
+use format::{TAG_LEN, VERSION, VaultImage};
 
 /// Argon2id parameters, stored alongside the wrapped VEK so they can be tuned
 /// later without breaking existing vaults.
@@ -123,6 +125,9 @@ pub struct Snapshot {
 struct Unlocked {
     vek: Zeroizing<[u8; VEK_LEN]>,
     entries: Vec<Entry>,
+    /// Deletion records (P12 sync): persisted with the entries so a merge
+    /// never resurrects a deleted entry against an older edit.
+    tombstones: Vec<Tombstone>,
 }
 
 pub struct Core {
@@ -273,13 +278,14 @@ impl Core {
             ciphertext,
         };
 
-        let image = seal(&wrapped, &vek, &[])?;
+        let image = seal(&wrapped, &vek, &[], &[])?;
         let bytes = image.to_bytes();
         self.store.save(&bytes).map_err(|_| Error::Storage)?;
         self.raw = Some(bytes);
         self.enter_unlocked(Unlocked {
             vek,
             entries: Vec::new(),
+            tombstones: Vec::new(),
         });
         Ok(())
     }
@@ -305,9 +311,13 @@ impl Core {
             &image.content_ciphertext,
             &image.content_aad(),
         )?;
-        let entries: Vec<Entry> = serde_json::from_slice(&plaintext).map_err(|_| Error::Corrupt)?;
+        let content = parse_content(image.version, &plaintext)?;
 
-        self.enter_unlocked(Unlocked { vek, entries });
+        self.enter_unlocked(Unlocked {
+            vek,
+            entries: content.entries,
+            tombstones: content.tombstones,
+        });
         Ok(())
     }
 
@@ -341,9 +351,13 @@ impl Core {
             &image.content_ciphertext,
             &image.content_aad(),
         )?;
-        let entries: Vec<Entry> = serde_json::from_slice(&plaintext).map_err(|_| Error::Corrupt)?;
+        let content = parse_content(image.version, &plaintext)?;
 
-        self.enter_unlocked(Unlocked { vek: key, entries });
+        self.enter_unlocked(Unlocked {
+            vek: key,
+            entries: content.entries,
+            tombstones: content.tombstones,
+        });
         Ok(())
     }
 
@@ -355,6 +369,7 @@ impl Core {
                 entry.zeroize();
             }
             unlocked.entries.clear();
+            unlocked.tombstones.clear();
         }
         self.last_activity = None;
         self.backgrounded_at = None;
@@ -495,8 +510,11 @@ impl Core {
         self.persist()
     }
 
-    /// Remove an entry by id (zeroizing it), then re-encrypt and persist.
+    /// Remove an entry by id (zeroizing it) and record a tombstone so a
+    /// future sync merge never resurrects it against an older edit (P12),
+    /// then re-encrypt and persist.
     pub fn delete_entry(&mut self, id: &str) -> Result<(), Error> {
+        let now = unix_secs();
         {
             let unlocked = self.unlocked.as_mut().ok_or(Error::Locked)?;
             let pos = unlocked
@@ -506,6 +524,13 @@ impl Core {
                 .ok_or(Error::NotFound)?;
             let mut removed = unlocked.entries.remove(pos);
             removed.zeroize();
+            match unlocked.tombstones.iter_mut().find(|t| t.id == id) {
+                Some(t) => t.deleted_at = now,
+                None => unlocked.tombstones.push(Tombstone {
+                    id: id.to_owned(),
+                    deleted_at: now,
+                }),
+            }
         }
         self.persist()
     }
@@ -533,14 +558,21 @@ impl Core {
         Ok(())
     }
 
-    /// Re-encrypt the current entries under the stored wrapped VEK and write
-    /// the image atomically. The wrapped VEK (and thus the KEK/password binding)
-    /// is unchanged; only the content ciphertext and its nonce are refreshed.
+    /// Re-encrypt the current entries and tombstones under the stored wrapped
+    /// VEK and write the image atomically, always in the current format
+    /// version (the first persist upgrades a legacy v1 image to v2). The
+    /// wrapped VEK (and thus the KEK/password binding) is unchanged; only the
+    /// content ciphertext and its nonce are refreshed.
     fn persist(&mut self) -> Result<(), Error> {
         let unlocked = self.unlocked.as_ref().ok_or(Error::Locked)?;
         let bytes = self.raw.as_ref().ok_or(Error::NoVault)?;
         let wrapped = VaultImage::parse(bytes)?.wrapped;
-        let image = seal(&wrapped, &unlocked.vek, &unlocked.entries)?;
+        let image = seal(
+            &wrapped,
+            &unlocked.vek,
+            &unlocked.entries,
+            &unlocked.tombstones,
+        )?;
         let new_bytes = image.to_bytes();
         self.store.save(&new_bytes).map_err(|_| Error::Storage)?;
         self.raw = Some(new_bytes);
@@ -551,17 +583,62 @@ impl Core {
     fn vek_bytes(&self) -> Option<[u8; VEK_LEN]> {
         self.unlocked.as_ref().map(|u| *u.vek)
     }
+
+    #[cfg(test)]
+    fn tombstones(&self) -> Vec<Tombstone> {
+        self.unlocked
+            .as_ref()
+            .map(|u| u.tombstones.clone())
+            .unwrap_or_default()
+    }
 }
 
-/// Encrypt `entries` under the VEK into a fresh vault image (new content nonce).
-fn seal(wrapped: &WrappedVek, vek: &[u8; VEK_LEN], entries: &[Entry]) -> Result<VaultImage, Error> {
-    let json = Zeroizing::new(serde_json::to_vec(entries).map_err(|_| Error::Crypto)?);
+/// Parse the decrypted content plaintext according to the image's format
+/// version: v1 is the bare entry list (no tombstones), v2 carries both.
+fn parse_content(version: u16, plaintext: &[u8]) -> Result<VaultContent, Error> {
+    if version == format::VERSION_V1 {
+        let entries: Vec<Entry> = serde_json::from_slice(plaintext).map_err(|_| Error::Corrupt)?;
+        Ok(VaultContent {
+            entries,
+            tombstones: Vec::new(),
+        })
+    } else {
+        serde_json::from_slice(plaintext).map_err(|_| Error::Corrupt)
+    }
+}
+
+/// The serialized v2 content body: a borrowed view so persisting never clones
+/// the sensitive plaintext entries.
+#[derive(serde::Serialize)]
+struct ContentBody<'a> {
+    entries: &'a [Entry],
+    tombstones: &'a [Tombstone],
+}
+
+/// Encrypt `entries` + `tombstones` under the VEK into a fresh v2 vault image
+/// (new content nonce).
+fn seal(
+    wrapped: &WrappedVek,
+    vek: &[u8; VEK_LEN],
+    entries: &[Entry],
+    tombstones: &[Tombstone],
+) -> Result<VaultImage, Error> {
+    let body = ContentBody {
+        entries,
+        tombstones,
+    };
+    let json = Zeroizing::new(serde_json::to_vec(&body).map_err(|_| Error::Crypto)?);
     let mut content_nonce = [0u8; NONCE_LEN];
     crypto::random_bytes(&mut content_nonce)?;
-    let header = format::header_bytes(wrapped, &content_nonce, json.len() + TAG_LEN);
-    let ciphertext =
-        crypto::encrypt_content(vek, &content_nonce, &json, &format::content_aad(&header))?;
+    let header = format::header_bytes(VERSION, wrapped, &content_nonce, json.len() + TAG_LEN);
+    let ciphertext = crypto::encrypt_content(
+        vek,
+        &content_nonce,
+        &json,
+        &format::content_aad(VERSION, &header),
+    )?;
     Ok(VaultImage {
+        version: VERSION,
         wrapped: wrapped.clone(),
         content_nonce: content_nonce.to_vec(),
         content_ciphertext: ciphertext,
@@ -1574,5 +1651,136 @@ mod tests {
         assert!(core.snapshot().platform_unlock_available);
         core.set_platform_unlock_available(false);
         assert!(!core.snapshot().platform_unlock_available);
+    }
+
+    // P12 slice ①: PANDEX v2 (entries + tombstones) with v1 read compatibility.
+
+    /// Seal a legacy v1 image (bare entry list, v1 AAD domain), mirroring the
+    /// pre-P12 writer, for migration tests.
+    fn seal_v1(password: &str, entries: &[Entry]) -> Vec<u8> {
+        use super::WrappedVek;
+        use crate::crypto::{NONCE_LEN, SALT_LEN, VEK_LEN};
+        use crate::format::{self, TAG_LEN, VaultImage};
+
+        let kdf = KdfParams::default();
+        let salt = [0x11u8; SALT_LEN];
+        let vek = Zeroizing::new([0x22u8; VEK_LEN]);
+        let wrap_nonce = [0x33u8; NONCE_LEN];
+        let kek = crypto::derive_kek(password, &salt, &kdf).unwrap();
+        let ciphertext = crypto::wrap_vek(&kek, &vek, &wrap_nonce).unwrap();
+        let wrapped = WrappedVek {
+            kdf,
+            salt: salt.to_vec(),
+            nonce: wrap_nonce.to_vec(),
+            ciphertext,
+        };
+        let json = serde_json::to_vec(entries).unwrap();
+        let content_nonce = [0x44u8; NONCE_LEN];
+        let header = format::header_bytes(1, &wrapped, &content_nonce, json.len() + TAG_LEN);
+        let content_ciphertext = crypto::encrypt_content(
+            &vek,
+            &content_nonce,
+            &json,
+            &format::content_aad(1, &header),
+        )
+        .unwrap();
+        VaultImage {
+            version: 1,
+            wrapped,
+            content_nonce: content_nonce.to_vec(),
+            content_ciphertext,
+        }
+        .to_bytes()
+    }
+
+    fn image_version(bytes: &[u8]) -> u16 {
+        u16::from_le_bytes([bytes[6], bytes[7]])
+    }
+
+    #[test]
+    fn new_vaults_are_written_as_v2() {
+        let dir = temp_dir("v2-write");
+        let path = dir.join("vault.pandex");
+        let mut core = Core::new(Box::new(FileStore::new(path.clone()))).unwrap();
+        core.create_vault(TEST_PASSWORD).unwrap();
+        assert_eq!(image_version(&std::fs::read(&path).unwrap()), 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn delete_writes_a_tombstone_that_survives_reopen() {
+        let dir = temp_dir("tombstone");
+        let path = dir.join("vault.pandex");
+        let mut core = Core::new(Box::new(FileStore::new(path.clone()))).unwrap();
+        core.create_vault(TEST_PASSWORD).unwrap();
+        let id = core
+            .add_entry(draft("GitHub", "octocat", "s3cret"))
+            .unwrap();
+        core.delete_entry(&id).unwrap();
+        assert_eq!(core.tombstones().len(), 1);
+        assert_eq!(core.tombstones()[0].id, id);
+        assert!(core.tombstones()[0].deleted_at > 0);
+        drop(core);
+
+        let mut reopened = Core::new(Box::new(FileStore::new(path.clone()))).unwrap();
+        reopened.unlock(TEST_PASSWORD).unwrap();
+        assert!(reopened.entries().is_empty());
+        assert_eq!(reopened.tombstones()[0].id, id);
+
+        // Locking clears the in-memory tombstones with the entries.
+        reopened.lock();
+        assert!(reopened.tombstones().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn v1_vault_unlocks_and_upgrades_on_first_write() {
+        let dir = temp_dir("v1-migrate");
+        let path = dir.join("vault.pandex");
+        let entries = vec![Entry {
+            id: "a".repeat(32),
+            title: "GitHub".to_owned(),
+            username: "octocat".to_owned(),
+            password: "s3cret".to_owned(),
+            urls: vec!["https://github.com".to_owned()],
+            notes: String::new(),
+            created_at: 1,
+            updated_at: 1,
+        }];
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, seal_v1(TEST_PASSWORD, &entries)).unwrap();
+
+        let mut core = Core::new(Box::new(FileStore::new(path.clone()))).unwrap();
+        core.unlock(TEST_PASSWORD).unwrap();
+        assert_eq!(core.snapshot().item_count, 1);
+        assert_eq!(core.entry(&"a".repeat(32)).unwrap().password, "s3cret");
+        assert!(core.tombstones().is_empty());
+        // Reading alone keeps the legacy version on disk.
+        assert_eq!(image_version(&std::fs::read(&path).unwrap()), 1);
+
+        // The first write upgrades to v2 (one-way migration).
+        core.add_entry(draft("GitLab", "octocat", "other")).unwrap();
+        assert_eq!(image_version(&std::fs::read(&path).unwrap()), 2);
+        drop(core);
+
+        let mut reopened = Core::new(Box::new(FileStore::new(path.clone()))).unwrap();
+        reopened.unlock(TEST_PASSWORD).unwrap();
+        assert_eq!(reopened.snapshot().item_count, 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn tampered_v1_content_fails_unlock() {
+        let dir = temp_dir("v1-tamper");
+        let path = dir.join("vault.pandex");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut bytes = seal_v1(TEST_PASSWORD, &[]);
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0x01;
+        std::fs::write(&path, &bytes).unwrap();
+
+        let mut core = Core::new(Box::new(FileStore::new(path.clone()))).unwrap();
+        assert_eq!(core.unlock(TEST_PASSWORD), Err(Error::InvalidPassword));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

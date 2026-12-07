@@ -4,7 +4,7 @@
 //!
 //! ```text
 //! magic[6] = "PANDEX"
-//! version u16 = 1
+//! version u16 = 1 | 2                        (writes are always 2)
 //! kdf m_cost u32 | t_cost u32 | p_cost u32
 //! salt[16]
 //! wrap_nonce[24]
@@ -14,35 +14,55 @@
 //! ```
 //!
 //! Everything before `content_ct` is the *header*. The content ciphertext is
-//! XChaCha20-Poly1305 under the VEK over the serde_json entry list, with the
-//! header bound in as AAD (domain-separated), so any header or content
-//! tampering fails the tag. The master password and KEK never appear here.
+//! XChaCha20-Poly1305 under the VEK, with the header bound in as AAD
+//! (domain-separated per version), so any header or content tampering fails
+//! the tag. The master password and KEK never appear here.
+//!
+//! Content plaintext by version:
+//! - v1: serde_json `Vec<Entry>` (read-compatible; AAD domain
+//!   `pandex-vault-content-v1`).
+//! - v2 (P12 sync): serde_json `{ entries, tombstones }` (AAD domain
+//!   `pandex-vault-content-v2`). The first persist upgrades a v1 image to v2
+//!   (one-way: older builds reject v2 as `Corrupt`).
 
 use crate::crypto::{NONCE_LEN, SALT_LEN, VEK_LEN};
 use crate::{Error, KdfParams, WrappedVek};
 
 const MAGIC: &[u8; 6] = b"PANDEX";
-const VERSION: u16 = 1;
+/// The version written by this build.
+pub const VERSION: u16 = 2;
+/// The legacy version still accepted on read (pre-sync vaults).
+pub const VERSION_V1: u16 = 1;
 /// Poly1305 tag length appended to every ciphertext.
 pub const TAG_LEN: usize = 16;
-/// Domain separation for the content encryption AAD.
-const CONTENT_AAD_DOMAIN: &[u8] = b"pandex-vault-content-v1";
+/// Domain separation for the content encryption AAD, per format version.
+const CONTENT_AAD_DOMAIN_V1: &[u8] = b"pandex-vault-content-v1";
+const CONTENT_AAD_DOMAIN_V2: &[u8] = b"pandex-vault-content-v2";
 
 /// A parsed (still encrypted) vault image: the wrapped VEK plus the encrypted
 /// content. Parsing does no key derivation and decrypts nothing.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct VaultImage {
+    /// Format version of the parsed image (1 or 2); selects the content
+    /// plaintext shape and the AAD domain at decrypt time.
+    pub version: u16,
     pub wrapped: WrappedVek,
     pub content_nonce: Vec<u8>,
     pub content_ciphertext: Vec<u8>,
 }
 
-/// The serialized header for a given wrapped VEK, content nonce and content
-/// ciphertext length. Deterministic, so it can be rebuilt byte-for-byte as AAD.
-pub fn header_bytes(wrapped: &WrappedVek, content_nonce: &[u8], content_ct_len: usize) -> Vec<u8> {
+/// The serialized header for a given format version, wrapped VEK, content
+/// nonce and content ciphertext length. Deterministic, so it can be rebuilt
+/// byte-for-byte as AAD.
+pub fn header_bytes(
+    version: u16,
+    wrapped: &WrappedVek,
+    content_nonce: &[u8],
+    content_ct_len: usize,
+) -> Vec<u8> {
     let mut h = Vec::new();
     h.extend_from_slice(MAGIC);
-    h.extend_from_slice(&VERSION.to_le_bytes());
+    h.extend_from_slice(&version.to_le_bytes());
     h.extend_from_slice(&wrapped.kdf.m_cost.to_le_bytes());
     h.extend_from_slice(&wrapped.kdf.t_cost.to_le_bytes());
     h.extend_from_slice(&wrapped.kdf.p_cost.to_le_bytes());
@@ -55,9 +75,15 @@ pub fn header_bytes(wrapped: &WrappedVek, content_nonce: &[u8], content_ct_len: 
     h
 }
 
-/// The content AAD: domain separator followed by the raw header bytes.
-pub fn content_aad(header: &[u8]) -> Vec<u8> {
-    let mut aad = CONTENT_AAD_DOMAIN.to_vec();
+/// The content AAD: the version's domain separator followed by the raw header
+/// bytes. Only called with a version accepted by [`VaultImage::parse`] (1|2).
+pub fn content_aad(version: u16, header: &[u8]) -> Vec<u8> {
+    let domain = if version == VERSION_V1 {
+        CONTENT_AAD_DOMAIN_V1
+    } else {
+        CONTENT_AAD_DOMAIN_V2
+    };
+    let mut aad = domain.to_vec();
     aad.extend_from_slice(header);
     aad
 }
@@ -71,7 +97,8 @@ impl VaultImage {
         if r.take(6)? != MAGIC {
             return Err(Error::Corrupt);
         }
-        if r.u16()? != VERSION {
+        let version = r.u16()?;
+        if version != VERSION && version != VERSION_V1 {
             return Err(Error::Corrupt);
         }
         let kdf = KdfParams {
@@ -93,6 +120,7 @@ impl VaultImage {
             return Err(Error::Corrupt);
         }
         Ok(Self {
+            version,
             wrapped: WrappedVek {
                 kdf,
                 salt,
@@ -107,6 +135,7 @@ impl VaultImage {
     /// The raw header bytes (everything before the content ciphertext).
     pub fn header_bytes(&self) -> Vec<u8> {
         header_bytes(
+            self.version,
             &self.wrapped,
             &self.content_nonce,
             self.content_ciphertext.len(),
@@ -115,7 +144,7 @@ impl VaultImage {
 
     /// The AAD binding the content ciphertext to this exact header.
     pub fn content_aad(&self) -> Vec<u8> {
-        content_aad(&self.header_bytes())
+        content_aad(self.version, &self.header_bytes())
     }
 
     /// Serialize back to the persisted file bytes.
@@ -153,12 +182,13 @@ impl<'a> Reader<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{TAG_LEN, VaultImage, header_bytes};
+    use super::{TAG_LEN, VERSION, VERSION_V1, VaultImage, content_aad, header_bytes};
     use crate::crypto::{NONCE_LEN, SALT_LEN, VEK_LEN};
     use crate::{Error, KdfParams, WrappedVek};
 
     fn sample_image() -> VaultImage {
         VaultImage {
+            version: VERSION,
             wrapped: WrappedVek {
                 kdf: KdfParams::default(),
                 salt: vec![0x11; SALT_LEN],
@@ -178,12 +208,35 @@ mod tests {
     }
 
     #[test]
+    fn legacy_v1_image_is_accepted() {
+        let mut image = sample_image();
+        image.version = VERSION_V1;
+        let parsed = VaultImage::parse(&image.to_bytes()).unwrap();
+        assert_eq!(parsed, image);
+        assert_eq!(parsed.version, VERSION_V1);
+    }
+
+    #[test]
+    fn aad_domain_depends_on_version() {
+        let image = sample_image();
+        let header = image.header_bytes();
+        let v1 = content_aad(VERSION_V1, &header);
+        let v2 = content_aad(VERSION, &header);
+        assert!(v1.starts_with(b"pandex-vault-content-v1"));
+        assert!(v2.starts_with(b"pandex-vault-content-v2"));
+        assert_ne!(v1, v2);
+        // The header itself is bound after the domain separator.
+        assert!(v2.ends_with(&header));
+    }
+
+    #[test]
     fn header_is_deterministic() {
         let image = sample_image();
         assert_eq!(image.header_bytes(), image.header_bytes());
         assert_eq!(
             image.header_bytes(),
             header_bytes(
+                image.version,
                 &image.wrapped,
                 &image.content_nonce,
                 image.content_ciphertext.len()
@@ -200,9 +253,11 @@ mod tests {
 
     #[test]
     fn unknown_version_is_corrupt() {
-        let mut bytes = sample_image().to_bytes();
-        bytes[6] = 0xFF;
-        assert_eq!(VaultImage::parse(&bytes), Err(Error::Corrupt));
+        for v in [0u8, 3, 0xFF] {
+            let mut bytes = sample_image().to_bytes();
+            bytes[6] = v;
+            assert_eq!(VaultImage::parse(&bytes), Err(Error::Corrupt));
+        }
     }
 
     #[test]

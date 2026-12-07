@@ -555,6 +555,16 @@ transport 测试 → ③ 服务端 crate + 部署文档 + 集成测试 → ④ a
 端到端手测（双向增改删、离线补传、冲突展示、令牌轮换、改主密码传播）；
 服务端部署文档可复现；构建链回归。
 
+**进展（2026-12-07）**：切片① 完成——PANDEX v2（内容 = entries +
+tombstones，v1 读兼容、首写单向迁移，AAD 域按版本选择 v1/v2）、
+`delete_entry` 写 tombstone（锁定即清）、`sync.rs` merge 纯逻辑（LWW +
+冲突报告，双向收敛、幂等、按 id 规范化排序）。平局裁决细化：远端 blob
+无记录级写入者身份，同秒平局由 device_id 改为**记录字段固定全序比较**，
+条目对 tombstone 同秒删除胜出（p12-sync.md / threat-model 已同步）。
+验证：`cargo fmt --check` ✓、`clippy --workspace --all-targets --locked
+-D warnings` ✓、`test --workspace --locked` ✓（core 86 = 68 + 18 新增 /
+ffi 8 / app 16 / protocol 6）、`nsh test` ✓ 30/30。切片②–④ 未开工。
+
 ---
 
 ## 新会话执行指引
