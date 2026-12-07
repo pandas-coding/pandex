@@ -563,7 +563,11 @@ tombstones，v1 读兼容、首写单向迁移，AAD 域按版本选择 v1/v2）
 条目对 tombstone 同秒删除胜出（p12-sync.md / threat-model 已同步）。
 验证：`cargo fmt --check` ✓、`clippy --workspace --all-targets --locked
 -D warnings` ✓、`test --workspace --locked` ✓（core 86 = 68 + 18 新增 /
-ffi 8 / app 16 / protocol 6）、`nsh test` ✓ 30/30。切片②–④ 未开工。
+ffi 8 / app 16 / protocol 6）、`nsh test` ✓ 30/30。提交 `939c80b` 经用户
+同意推送 github/main（连同立项文档 `eacfd7a`，远程哈希核对一致）；CI run
+[47859062030](https://github.com/pandas-coding/pandex/actions/runs/47859062030)
+三 job 全绿（check 3m25s / browser-extension 22s / windows-package 5m24s，
+无新增依赖、缓存命中）。切片②–④ 未开工。
 
 ---
 
