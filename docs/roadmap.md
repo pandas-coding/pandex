@@ -577,9 +577,12 @@ sync_tick/sync_fetched/sync_pushed、pull-merge-push-CAS bounded 3 次重试、
 blob（无冗余 push）、SHA-256 待推送判定（sha2 已在锁内，+1 依赖边）、
 指数退避 30s×2 上限 300s、周期 60s、锁定态不发网络（例外：配对恢复
 fetch）、`Snapshot.sync` + `sync_conflicts()`。验证：fmt ✓、clippy
---workspace --all-targets --locked -D warnings ✓、test ✓（core 105 =
-86 + 19 新增 / ffi 8 / app 16 / protocol 6）、nsh test 30/30 ✓。
-切片③④ 未开工。
+--workspace --all-targets --locked -D warnings ✓、test ✓（core 106 =
+86 + 20 新增 / ffi 8 / app 16 / protocol 6）、nsh test 30/30 ✓。
+首推 CI（run 47864677809）check 暴露采纳分支顺序依赖 flake：merge 按 id
+排序而远端 blob 保持插入序，Vec 相等比较依赖随机 id 顺序 → 改顺序无关
+`same_content` 比较 + 回归测试，原用例连跑 20 次全过；该 run 的
+windows-package IPC 冒烟步骤异常挂起超 24h，已取消。切片③④ 未开工。
 
 ---
 

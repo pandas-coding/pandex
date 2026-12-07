@@ -197,6 +197,18 @@ fn index_tombstones(tombstones: &[Tombstone]) -> BTreeMap<&str, &Tombstone> {
     tombstones.iter().map(|t| (t.id.as_str(), t)).collect()
 }
 
+/// Order-independent content equality: the merge canonicalizes by id while
+/// a remote blob keeps its insertion order, so plain Vec equality would
+/// spuriously differ (defeating the adopt-as-is optimization and making the
+/// clean-pull path depend on random id ordering). The length guards keep
+/// duplicate ids (invariant violation) from collapsing into equal maps.
+fn same_content(a: &VaultContent, b: &VaultContent) -> bool {
+    a.entries.len() == b.entries.len()
+        && a.tombstones.len() == b.tombstones.len()
+        && index_entries(&a.entries) == index_entries(&b.entries)
+        && index_tombstones(&a.tombstones) == index_tombstones(&b.tombstones)
+}
+
 // ===== P12 slice ②: sync configuration and state machine =====
 //
 // The core runs no network code: it emits [`SyncAction`]s for the caller's
@@ -670,18 +682,22 @@ impl Core {
         let merged = merge(&local, &remote);
         local.zeroize();
         self.sync.conflicts = merged.conflicts;
+        let mut merged_content = merged.content;
 
-        if merged.content == remote {
+        if same_content(&merged_content, &remote) {
             // The server already holds the winning content: adopt its blob
             // byte-for-byte (wrap included) — no re-encryption, no push.
-            remote.zeroize();
-            let content = merged.content;
+            // Keep the remote's display order.
+            merged_content.zeroize();
+            let mut content = remote;
             if self.store.save(&blob).is_err() {
+                content.zeroize();
                 self.sync.fail(SyncErrorKind::Storage, now);
                 return None;
             }
             self.raw = Some(blob.clone());
             if self.commit_sync_state(version, Some(&blob)).is_err() {
+                content.zeroize();
                 self.sync.fail(SyncErrorKind::Storage, now);
                 return None;
             }
@@ -696,23 +712,29 @@ impl Core {
         // password change propagates with the newer blob; the VEK itself is
         // unchanged, so no data is lost), then push with CAS.
         remote.zeroize();
-        let content = merged.content;
-        let bytes = match crate::seal(&image.wrapped, &vek, &content.entries, &content.tombstones) {
+        let bytes = match crate::seal(
+            &image.wrapped,
+            &vek,
+            &merged_content.entries,
+            &merged_content.tombstones,
+        ) {
             Ok(image) => image.to_bytes(),
             Err(_) => {
+                merged_content.zeroize();
                 self.sync.fail(SyncErrorKind::Storage, now);
                 return None;
             }
         };
         if self.store.save(&bytes).is_err() {
+            merged_content.zeroize();
             self.sync.fail(SyncErrorKind::Storage, now);
             return None;
         }
         self.raw = Some(bytes.clone());
         {
             let unlocked = self.unlocked.as_mut().unwrap();
-            unlocked.entries = content.entries;
-            unlocked.tombstones = content.tombstones;
+            unlocked.entries = merged_content.entries;
+            unlocked.tombstones = merged_content.tombstones;
         }
         // CAS baseline; the pushed hash is only committed on push success.
         if self.commit_sync_state(version, None).is_err() {
@@ -1731,5 +1753,27 @@ mod tests {
                 .is_none()
         );
         assert_eq!(core.snapshot().sync.state, SyncState::Idle);
+    }
+
+    #[test]
+    fn content_equality_ignores_order() {
+        // Regression: the clean-pull adopt path must not depend on random
+        // id ordering (merge sorts by id; a remote blob keeps insertion
+        // order). Vec equality here was a CI flake.
+        let e1 = entry("a", 10, "pa");
+        let e2 = entry("b", 20, "pb");
+        let c1 = content(vec![e1.clone(), e2.clone()], vec![tomb("c", 30)]);
+        let c2 = content(vec![e2.clone(), e1.clone()], vec![tomb("c", 30)]);
+        assert!(super::same_content(&c1, &c2));
+        assert!(!super::same_content(
+            &c1,
+            &content(vec![entry("a", 10, "different")], vec![])
+        ));
+        // Duplicate ids must not collapse into equal maps.
+        let dup = content(vec![e1.clone(), e1], vec![]);
+        assert!(!super::same_content(
+            &dup,
+            &content(vec![entry("a", 10, "pa")], vec![])
+        ));
     }
 }
