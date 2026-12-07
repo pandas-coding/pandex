@@ -311,6 +311,46 @@ core 增加「平台包裹的 VEK」接口（core 不直接调平台 SDK，密�
 启用/解锁/撤销/重启策略全闭环、Honor 兼容性复测、构建链回归 Android 本地 + 真机 + Windows CI）。
 P8 剩余 = Windows Hello（手测项）。
 
+### P8 Windows Hello 实现记录（2026-12-07，待手测）
+
+实现（core 零改动，复用 P8 Android 的 core 接口与薄壳信号/UI）：
+
+- `src/biometric.rs`（`#[cfg(any(windows, test))]`，仿 ipc_dispatch 模式）：
+  Windows 宿主侧进程内模块。NSH 0.6.1 Windows 无 URL 拦截钩子（`open_url`
+  直接 `ShellExecuteW`），不走 Android 的 pandex URL 通道。
+  `UserConsentVerifier` Hello 验证 + DPAPI（用户作用域、
+  `CRYPTPROTECT_UI_FORBIDDEN`）包裹 VEK；wrap = `boot_id(u64 LE) ||
+  len(u32 LE) || blob`，原子写 `data_dir/biometric-vek.wrap`；重启门
+  boot id = now − `GetTickCount64`/1000（5s 容差），主密码解锁 rearm；
+  后台线程 + `pollster::block_on` + std mpsc 事件（薄壳 50ms 轮询），
+  busy 标志单弹窗；错误 reason 对齐 Android。安全细节：Event 无 Debug、
+  DPAPI 解密缓冲清零后 LocalFree、VEK 全程 Zeroizing。
+- 薄壳接线：URL 通道与 `app_message/param/hex_*` helpers 收归
+  `cfg(not(windows))`；Windows 直调模块（enable/unlock/disable/rearm），
+  事件→信号映射与 Android URL 回复逐条一致。顺带消除打包版
+  `pandex://host/hello` scheme 自拉起；Autofill 开关行改平台门控 helper
+  （Windows 隐藏，P10 Android-only）。
+- 依赖：windows target 加 `windows 0.62`（Security_Credentials_UI /
+  Win32_Security_Cryptography / Win32_System_SystemInformation 等）与
+  `pollster 0.4`，均已在 Cargo.lock（nsh 引入），无新增包。
+- threat-model 增「Windows Hello 与 DPAPI（P8 Windows 实现定稿，待手测）」：
+  DPAPI 静态保护 + Hello 应用层门禁（同 Honor 取舍）、无录入失效自动撤销。
+
+验证：
+
+- Linux 本地：`cargo fmt --check` ✓、`cargo clippy --workspace --all-targets
+  --locked -D warnings` ✓、`cargo test --workspace --locked` ✓（app 16 =
+  biometric 纯逻辑新增 8 + ipc_dispatch 8；core 68 / ffi 8 / protocol 6）；
+  `nsh test` ✓ 30/30（Android 宿主通道模拟、重启 rearm、token 防注入、
+  autofill 开关用例全部不受影响）。
+- Windows 门控代码交叉 type-check：biometric.rs 经 scratch crate（仅
+  windows/pollster/zeroize 依赖，绕开 onig_sys 阻塞）`cargo check --target
+  x86_64-pc-windows-msvc --all-targets` ✓。
+- **受阻项**：薄壳接线的 Windows 编译验证与真 Hello 手测未完成——WSL
+  宿主机互操作异常（除 tasklist 外 Windows 进程启动挂起），原生构建路径
+  暂不可用；完整交叉构建仍受 onig_sys 阻塞。待环境恢复后补 Windows
+  本机 clippy/build + 手测（启用/解锁/禁用/重启 rearm，对齐 Android 验收）。
+
 ## P9 UniFFI C-ABI 门面
 
 **范围**：新 crate `crates/pandex-ffi`（门面独立成 crate，core 保持 `#![forbid(unsafe_code)]`），
@@ -511,7 +551,7 @@ P11 验收完成，M4 达成。下一步 = P12（P8 剩余 Windows Hello 可并�
 - [x] P5 加密基础（含 threat-model 定稿）
 - [x] P6 数据模型 + 持久化（含 Proton 风格 UI 刷新与刘海安全区修复）
 - [x] P7 超时自动锁定（含会话加固与 Proton Pass 风格应用图标）
-- [ ] P8 生物识别 + 平台密钥管理（Android ✓ 2026-12-01/02；Windows Hello 待办）
+- [ ] P8 生物识别 + 平台密钥管理（Android ✓ 2026-12-01/02；Windows Hello 已实现 2026-12-07，待手测）
 - [x] P9 UniFFI 门面（2026-12-01）
 - [x] P10 Android Autofill 真实接入（代码/自动化/构建链/真机服务流程/可视化填充与保存 ✓ 2026-12-01/02）
 - [x] P11 浏览器扩展 + Native Messaging（代码/自动化/构建链/Chrome+Firefox 手测 ✓ 2026-12-06）

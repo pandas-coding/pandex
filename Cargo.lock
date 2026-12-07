@@ -2591,9 +2591,11 @@ dependencies = [
  "nsh-platform-windows",
  "pandex-core",
  "pandex-native-protocol",
+ "pollster",
  "serde_json",
  "tokio",
  "url",
+ "windows",
  "zeroize",
 ]
 

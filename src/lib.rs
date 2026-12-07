@@ -21,7 +21,11 @@ use pandex_core::{
     Core, EntryDraft, EntrySummary, Error, FileStore, MemoryStore, Snapshot, VaultStore,
 };
 use zeroize::Zeroize;
+#[cfg(windows)]
+use zeroize::Zeroizing;
 
+#[cfg(any(windows, test))]
+mod biometric;
 #[cfg(windows)]
 mod ipc;
 #[cfg(any(windows, test))]
@@ -45,6 +49,13 @@ pub fn App() -> impl IntoElement {
     let data_path = data_dir();
     #[cfg(windows)]
     let browser_ipc_enabled = data_path.is_some();
+    // P8 Windows Hello: the in-process host half of the biometric path (NSH's
+    // Windows backend has no URL interception hook; see src/biometric.rs).
+    // Headless tests have no data directory, so the path stays unavailable.
+    #[cfg(windows)]
+    let biometric_host = data_path
+        .as_ref()
+        .map(|dir| Rc::new(biometric::Biometric::start(dir)));
     let store: Box<dyn VaultStore> = match data_path {
         Some(dir) => Box::new(FileStore::new(dir.join("vault.pandex"))),
         None => Box::new(MemoryStore::new()),
@@ -71,9 +82,11 @@ pub fn App() -> impl IntoElement {
     let bio_available = signal(false);
     let bio_enrolled = signal(false);
     let bio_boot_locked = signal(false);
+    #[cfg(not(windows))]
     let bio_token = signal(String::new());
     // P10 autofill authorization: the host's report of the revocable gate.
     let af_enabled = signal(true);
+    #[cfg(not(windows))]
     let af_token = signal(String::new());
     // P11 browser access: the revocable session gate and the get/save request
     // parked for the user's decision. Only the Windows app serves the pipe;
@@ -264,11 +277,13 @@ pub fn App() -> impl IntoElement {
         }
     });
 
-    // P8 host channel: `pandex://host/...` URLs go to the Kotlin host (its
-    // OpenUrlHandler), `pandex://app/...` URLs come back through
+    // P8 host channel (Android): `pandex://host/...` URLs go to the Kotlin
+    // host (its OpenUrlHandler), `pandex://app/...` URLs come back through
     // next_url_scheme_open. Every host message carries a per-launch token
     // (established by `hello`) so a URL injected from outside the process
-    // (an ACTION_VIEW intent) cannot drive the unlock path.
+    // (an ACTION_VIEW intent) cannot drive the unlock path. Windows has no
+    // URL hook and uses the in-process biometric module below instead.
+    #[cfg(not(windows))]
     {
         let state = Rc::clone(&state);
         let refresh = Rc::clone(&refresh);
@@ -354,6 +369,66 @@ pub fn App() -> impl IntoElement {
             }
         });
     }
+    // P8 Windows Hello: poll the in-process host's events; each arm mirrors
+    // the matching Android URL reply above.
+    #[cfg(windows)]
+    if let Some(host) = biometric_host.as_ref() {
+        let host = Rc::clone(host);
+        let state = Rc::clone(&state);
+        let refresh = Rc::clone(&refresh);
+        let touch = Rc::clone(&touch);
+        set_interval(Duration::from_millis(50), move || {
+            while let Some(event) = host.poll() {
+                match event {
+                    biometric::Event::Status {
+                        available,
+                        enrolled,
+                        boot_locked,
+                    } => {
+                        bio_available.set(available);
+                        bio_enrolled.set(enrolled);
+                        bio_boot_locked.set(boot_locked);
+                        state
+                            .core
+                            .borrow_mut()
+                            .set_platform_unlock_available(available && enrolled && !boot_locked);
+                        refresh();
+                    }
+                    biometric::Event::Enabled => {
+                        bio_enrolled.set(true);
+                        bio_boot_locked.set(false);
+                        state
+                            .core
+                            .borrow_mut()
+                            .set_platform_unlock_available(bio_available.get());
+                        refresh();
+                    }
+                    biometric::Event::Disabled => {
+                        bio_enrolled.set(false);
+                        state.core.borrow_mut().set_platform_unlock_available(false);
+                        refresh();
+                    }
+                    biometric::Event::Unlocked(vek) => {
+                        let result = state.core.borrow_mut().unlock_with_platform_key(&*vek);
+                        match result {
+                            Ok(()) => {
+                                error.set(String::new());
+                                touch();
+                                refresh();
+                            }
+                            Err(_) => error.set(biometric_error_message("failed")),
+                        }
+                    }
+                    biometric::Event::Error(reason) => {
+                        if reason != "canceled" {
+                            error.set(biometric_error_message(reason));
+                        }
+                    }
+                }
+            }
+        });
+    }
+    #[cfg(not(windows))]
     let bio_unlock: Rc<dyn Fn()> = {
         let touch = Rc::clone(&touch);
         Rc::new(move || {
@@ -361,6 +436,7 @@ pub fn App() -> impl IntoElement {
             drop(open_url("pandex://host/biometric/unlock"));
         })
     };
+    #[cfg(not(windows))]
     let bio_enable: Rc<dyn Fn()> = {
         let core = Rc::clone(&state.core);
         Rc::new(move || {
@@ -378,10 +454,57 @@ pub fn App() -> impl IntoElement {
             )));
         })
     };
+    #[cfg(not(windows))]
     let bio_disable: Rc<dyn Fn()> = Rc::new(move || {
         drop(open_url("pandex://host/biometric/disable"));
     });
-    // P10: flip the host's autofill authorization gate (the provider reads it).
+    // P8 Windows Hello: the same actions, straight into the in-process host.
+    #[cfg(windows)]
+    let bio_unlock: Rc<dyn Fn()> = {
+        let touch = Rc::clone(&touch);
+        let host = biometric_host.clone();
+        Rc::new(move || {
+            touch();
+            if let Some(host) = host.as_ref() {
+                host.unlock();
+            }
+        })
+    };
+    #[cfg(windows)]
+    let bio_enable: Rc<dyn Fn()> = {
+        let core = Rc::clone(&state.core);
+        let host = biometric_host.clone();
+        Rc::new(move || {
+            let Some(host) = host.as_ref() else {
+                return;
+            };
+            let mut vek = match core.borrow().export_vek() {
+                Ok(v) => v,
+                Err(e) => {
+                    error.set(error_message(e));
+                    return;
+                }
+            };
+            let key: [u8; biometric::VEK_LEN] = vek
+                .as_slice()
+                .try_into()
+                .expect("core exports a 32-byte VEK");
+            vek.zeroize();
+            host.enable(Zeroizing::new(key));
+        })
+    };
+    #[cfg(windows)]
+    let bio_disable: Rc<dyn Fn()> = {
+        let host = biometric_host.clone();
+        Rc::new(move || {
+            if let Some(host) = host.as_ref() {
+                host.disable();
+            }
+        })
+    };
+    // P10: flip the host's autofill authorization gate (the provider reads
+    // it). Android-only: Windows has no autofill service and no URL host.
+    #[cfg(not(windows))]
     let af_toggle: Rc<dyn Fn()> = Rc::new(move || {
         if af_enabled.get() {
             drop(open_url("pandex://host/autofill/disable"));
@@ -389,6 +512,8 @@ pub fn App() -> impl IntoElement {
             drop(open_url("pandex://host/autofill/enable"));
         }
     });
+    #[cfg(windows)]
+    let af_toggle: Rc<dyn Fn()> = Rc::new(|| {});
 
     let create: Rc<dyn Fn()> = {
         let core = Rc::clone(&state.core);
@@ -421,6 +546,8 @@ pub fn App() -> impl IntoElement {
         let core = Rc::clone(&state.core);
         let refresh = Rc::clone(&refresh);
         let touch = Rc::clone(&touch);
+        #[cfg(windows)]
+        let biometric_host = biometric_host.clone();
         Rc::new(move || {
             let result = core.borrow_mut().unlock(&password.get());
             match result {
@@ -429,8 +556,15 @@ pub fn App() -> impl IntoElement {
                     error.set(String::new());
                     // A master-password unlock re-arms the platform path
                     // after a reboot (the host clears its boot lock).
+                    #[cfg(not(windows))]
                     if bio_enrolled.get() {
                         drop(open_url("pandex://host/biometric/rearm"));
+                    }
+                    #[cfg(windows)]
+                    if bio_enrolled.get()
+                        && let Some(host) = biometric_host.as_ref()
+                    {
+                        host.rearm();
                     }
                     touch();
                     refresh();
@@ -915,33 +1049,10 @@ pub fn App() -> impl IntoElement {
                                         .child(when(move || !form_open.get(), {
                                             let af_toggle = Rc::clone(&af_toggle);
                                             move || {
-                                                view()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .px_5()
-                                                    .py_3()
-                                                    .rounded(px(12.0))
-                                                    .bg(move || theme().secondary)
-                                                    .active(|s| s.opacity(0.6))
-                                                    .on_press({
-                                                        let af_toggle = Rc::clone(&af_toggle);
-                                                        move || af_toggle()
-                                                    })
-                                                    .child(
-                                                        text(move || {
-                                                            if af_enabled.get() {
-                                                                "Autofill: On"
-                                                            } else {
-                                                                "Autofill: Off"
-                                                            }
-                                                        })
-                                                        .text_size(px(16.0))
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(move || {
-                                                            theme().secondary_foreground
-                                                        }),
-                                                    )
+                                                autofill_toggle_row(
+                                                    af_enabled,
+                                                    Rc::clone(&af_toggle),
+                                                )
                                             }
                                         }))
                                         .child(when(move || !form_open.get(), {
@@ -1116,6 +1227,39 @@ fn browser_approval_card(
     _allow: Rc<dyn Fn()>,
     _deny: Rc<dyn Fn()>,
 ) -> impl IntoElement {
+    view()
+}
+
+/// The revocable autofill-authorization gate (P10). Android-only: Windows
+/// has no autofill service, so the row renders nothing there.
+#[cfg(not(windows))]
+fn autofill_toggle_row(enabled: Signal<bool>, toggle: Rc<dyn Fn()>) -> impl IntoElement {
+    view()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .px_5()
+        .py_3()
+        .rounded(px(12.0))
+        .bg(move || theme().secondary)
+        .active(|s| s.opacity(0.6))
+        .on_press(move || toggle())
+        .child(
+            text(move || {
+                if enabled.get() {
+                    "Autofill: On"
+                } else {
+                    "Autofill: Off"
+                }
+            })
+            .text_size(px(16.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(move || theme().secondary_foreground),
+        )
+}
+
+#[cfg(windows)]
+fn autofill_toggle_row(_enabled: Signal<bool>, _toggle: Rc<dyn Fn()>) -> impl IntoElement {
     view()
 }
 
@@ -1321,7 +1465,9 @@ fn biometric_error_message(reason: &str) -> String {
 }
 
 /// Parse a `pandex://app/<cmd>?k=v&...` message from the host. Values are
-/// hex/flags only, so no percent-decoding is needed.
+/// hex/flags only, so no percent-decoding is needed. Android URL channel
+/// only; Windows uses the in-process biometric module.
+#[cfg(not(windows))]
 fn app_message(url: &str) -> Option<(String, Vec<(String, String)>)> {
     let rest = url.strip_prefix("pandex://app/")?;
     let (cmd, query) = rest.split_once('?').unwrap_or((rest, ""));
@@ -1336,6 +1482,7 @@ fn app_message(url: &str) -> Option<(String, Vec<(String, String)>)> {
     Some((cmd.to_owned(), params))
 }
 
+#[cfg(not(windows))]
 fn param(params: &[(String, String)], key: &str) -> Option<String> {
     params
         .iter()
@@ -1343,10 +1490,12 @@ fn param(params: &[(String, String)], key: &str) -> Option<String> {
         .map(|(_, v)| v.clone())
 }
 
+#[cfg(not(windows))]
 fn hex_encode(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+#[cfg(not(windows))]
 fn hex_decode(s: &str) -> Option<Vec<u8>> {
     if !s.len().is_multiple_of(2) {
         return None;

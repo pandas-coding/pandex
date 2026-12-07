@@ -163,8 +163,50 @@ core 不为安全决策读系统时钟（条目元数据时间戳除外），hea
   宿主是 plain Activity（非 FragmentActivity），零新增依赖；API < 28 报告
   不可用，回退纯主密码。
 
-Windows Hello（P8 剩余项，待办）：验证后取 DPAPI 保护的 VEK；无 Hello 设备
-回退纯主密码。CI 不可测，列为手测项。
+## Windows Hello 与 DPAPI（P8 Windows 实现定稿，待手测）
+
+生物识别只是解锁便捷路径，主密码仍是最终恢复手段。core 接口与 Android 完全
+复用（`export_vek` / `unlock_with_platform_key` / 能力快照），零 core 改动。
+
+**同进程宿主**：NSH 0.6.1 Windows 后端无 URL 拦截钩子（`open_url` 直接
+`ShellExecuteW`），Android 式 `pandex://host/…` 通道不可用。Windows 宿主功能
+做成 app crate 内 `src/biometric.rs`（`#[cfg(windows)]`），薄壳直调，信任边界
+不变（同进程，无外部注入面，无需 token）。
+
+**密钥层级**：解锁态 core `export_vek()` → 宿主经 `UserConsentVerifier`
+（Windows Hello）验证后，DPAPI `CryptProtectData`（用户作用域，
+`CRYPTPROTECT_UI_FORBIDDEN`）包裹 VEK，原子写 `data_dir/biometric-vek.wrap`
+（`boot_id(u64 LE) || blob_len(u32 LE) || DPAPI blob`）。主密码包裹的
+`WrappedVek` 不变。
+
+**安全基线（取舍）**：DPAPI 用户作用域 = 静态保护（防其他用户/离线窃取）；
+Hello 验证是**应用层门禁**——同用户进程理论上可直接 `CryptUnprotectData`，
+与 Honor 兼容路径同级取舍，不宣称 Hello 绑定每次 VEK 操作。后续硬化方向：
+`KeyCredentialManager`（Hello 绑定 NGC 密钥）。
+
+**解锁**：`RequestVerificationAsync` → `Verified` → `CryptUnprotectData` →
+VEK 注入 core；内容 AEAD tag 仍是门槛。解密缓冲先 `write_bytes` 清零再
+`LocalFree`；VEK 全程 `Zeroizing`；`Event` 不实现 `Debug`（防密钥进日志）。
+
+**重启策略**：boot id = unix now − `GetTickCount64()/1000`（5s 容差吸收漂移）；
+不符即隐藏生物识别、强制主密码；主密码解锁后 `rearm` 重写 boot id。DPAPI
+本身跨重启可用，此为策略门而非硬件约束。
+
+**可撤销**：Disable 删除 wrap；无录入变化自动撤销（DPAPI 不随生物识别录入
+变化失效，不同于 Android Keystore）；Hello 移除时 `CheckAvailabilityAsync`
+报不可用、按钮隐藏。
+
+**能力查询**：`CheckAvailabilityAsync == Available` ∧ wrap 存在 ∧ 未重启锁定
+→ `set_platform_unlock_available`；无 Hello 设备回退纯主密码。
+
+**线程模型**：验证 + DPAPI 在后台线程（`pollster::block_on` 阻塞 WinRT
+`IAsyncOperation`），事件经 std mpsc 由薄壳 50ms 轮询，UI/P7 tick 不阻塞；
+`busy` 原子标志保证单弹窗。
+
+**与 Android 通道的配套差异**：Windows 打包版不再发 `pandex://host/hello`
+（消除 scheme 自拉起）；Autofill 开关行 Windows 隐藏（P10 Android-only）。
+
+CI 不可测（无 Hello 硬件/会话），列为手测项。
 
 ## Android Autofill 信任边界（P10 定稿）
 
@@ -254,5 +296,5 @@ unpacked ID，Firefox `browser_specific_settings.gecko.id`。安装/卸载走
 - ~~库文件格式 / 存储~~：已于 P6 定稿（见上）；备份与迁移机制仍待定。
 - ~~后台 / 超时锁定策略细节~~：已于 P7 定稿（见上）。
 - ~~平台硬件密钥（Android Keystore）与生物识别~~：已于 P8 Android 定稿（见上）；
-  Windows Hello 为 P8 剩余待办。
+  Windows Hello 已实现（见上），待手测验收。
 - 同步范围与冲突策略 → P12。
