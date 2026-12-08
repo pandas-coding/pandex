@@ -611,6 +611,8 @@ CI run **48077700242 三 job 全绿**。
 app 16 / protocol 6 / sync-server 12）、nsh test 35/35 ✓；Android 链：
 nsh package arm64 ✓（ureq/ring 交叉编译验证）、cargo ndk ffi .so ✓、
 gradle assembleDebug/assembleRelease/autofill lint ✓、APK 结构 2/2 ✓。
+提交 `119ba0c` 推送后 CI run **48082970095 三 job 全绿**（check 4m11s /
+browser-extension 12s / windows-package 22m45s，ureq 依赖边缓存未命中）。
 **双 Android 端到端手测延后**（用户暂无第二台设备；组网已定 portproxy，
 见 sync-server.md）——P12 验收未闭环，进度不打勾。
 
