@@ -18,8 +18,9 @@ mod sync;
 pub use model::{Entry, EntryDraft, EntrySummary, Tombstone, VaultContent};
 pub use storage::{FileStore, MemoryStore, VaultStore};
 pub use sync::{
-    ConflictKind, ConflictNote, MergeResult, Side, SyncAction, SyncErrorKind, SyncFetchResult,
-    SyncPairing, SyncPhase, SyncPushResult, SyncSnapshot, SyncState, merge,
+    ConflictKind, ConflictNote, MergeResult, Side, SyncAction, SyncConfigView, SyncErrorKind,
+    SyncFetchResult, SyncPairing, SyncPhase, SyncPushResult, SyncRotateResult, SyncSnapshot,
+    SyncState, merge,
 };
 
 use zeroize::{Zeroize, Zeroizing};

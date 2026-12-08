@@ -596,7 +596,23 @@ workspace 成员；Cargo.lock 新增 axum/hyper/tower 等包）。线协议细�
 [sync-server.md](sync-server.md)（WSL LAN portproxy/mirrored 两方案 +
 VPS systemd/Caddy TLS + curl 冒烟）。验证：fmt ✓、clippy --workspace
 --all-targets --locked -D warnings ✓、test ✓（core 106 / ffi 8 / app 16 /
-protocol 6 / sync-server 12）、nsh test 30/30 ✓。切片④ 未开工。
+protocol 6 / sync-server 12）、nsh test 30/30 ✓。提交 `0fe568a` 推送后
+CI run **48077700242 三 job 全绿**。
+
+**切片④ 代码完成（2026-12-08，双机手测延后）**：core 增 rotate-token
+动作/结果（`SyncPhase::Rotate`、`rotate_token`/`sync_rotated`/
+`sync_config_view`，5 新测试）；app 新增 `src/sync_transport.rs`
+（ureq 3.5.2 阻塞 HTTP + rustls/ring，后台线程 + mpsc，P8 同款；
+`http_status_as_error(false)` 保 409 body 可读）、sync.json 注入、200ms
+轮询驱动动作/结果环、同步设置区（状态行/启用/轮换/禁用/立即同步/配对串
+显示 + `set_clipboard` 复制/http 警示）、首屏恢复分支（三字段 + 校验）、
+锁定清除配对串。nsh test 5 新用例（配对显示/禁用/锁定清除/轮换刷新/恢复
+校验）。验证：fmt ✓、clippy -D warnings ✓、test ✓（core 111 / ffi 8 /
+app 16 / protocol 6 / sync-server 12）、nsh test 35/35 ✓；Android 链：
+nsh package arm64 ✓（ureq/ring 交叉编译验证）、cargo ndk ffi .so ✓、
+gradle assembleDebug/assembleRelease/autofill lint ✓、APK 结构 2/2 ✓。
+**双 Android 端到端手测延后**（用户暂无第二台设备；组网已定 portproxy，
+见 sync-server.md）——P12 验收未闭环，进度不打勾。
 
 ---
 

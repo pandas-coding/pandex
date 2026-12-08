@@ -298,3 +298,74 @@ test("edit and delete an entry", async () => {
   expect(app.texts()).not.toContain("GitHub Enterprise");
   expect(app.texts()).toContain("Vault");
 });
+
+// P12: sync settings render from the core snapshot. The HTTP transport runs
+// on a background thread (real network), so these cases assert the
+// deterministic UI states — pairing display, disable, lock wipe, rotation
+// and restore validation — not the network-dependent status transitions
+// (those are covered by the core's mock-transport tests).
+test("enable sync shows the pairing material and copy action", async () => {
+  const app = await open(".");
+  await createVault(app);
+  expect(app.texts()).toContain("Sync: Off");
+
+  await app.type("id:sync-url", "http://127.0.0.1:9");
+  await app.press("Enable sync");
+  const pairing = app.texts().find((t) => t.includes("http://127.0.0.1:9\n"));
+  expect(pairing).toBeTruthy();
+  expect(
+    /http:\/\/127\.0\.0\.1:9\n[0-9a-f]{32}\n[0-9a-f]{64}/.test(pairing),
+  ).toBe(true);
+  expect(app.texts()).toContain("Copy pairing");
+  expect(app.texts()).toContain("Sync now");
+  expect(app.texts()).toContain("Rotate token");
+  expect(app.texts()).toContain("Disable sync");
+  expect(app.texts()).toContain(
+    "Transport not encrypted (LAN only) — content stays end-to-end encrypted.",
+  );
+});
+
+test("disable sync returns to off", async () => {
+  const app = await open(".");
+  await createVault(app);
+  await app.type("id:sync-url", "http://127.0.0.1:9");
+  await app.press("Enable sync");
+  await app.press("Disable sync");
+  expect(app.texts()).toContain("Sync: Off");
+  expect(app.texts()).not.toContain("Copy pairing");
+});
+
+test("lock wipes the pairing material but keeps the configuration", async () => {
+  const app = await open(".");
+  await createVault(app);
+  await app.type("id:sync-url", "http://127.0.0.1:9");
+  await app.press("Enable sync");
+  const pairing = app.texts().find((t) => t.includes("http://127.0.0.1:9\n"));
+  const token = pairing.split("\n")[2];
+  await app.press("Lock");
+  await app.type("id:master-password", "correct horse");
+  await app.press("Unlock");
+  expect(app.texts().join("\n")).not.toContain(token);
+  expect(app.texts().join("\n")).not.toContain("Sync: Off");
+});
+
+test("rotate token shows fresh pairing material", async () => {
+  const app = await open(".");
+  await createVault(app);
+  await app.type("id:sync-url", "http://127.0.0.1:9");
+  await app.press("Enable sync");
+  const first = app.texts().find((t) => t.includes("http://127.0.0.1:9\n"));
+  await app.press("Rotate token");
+  const second = app.texts().find((t) => t.includes("http://127.0.0.1:9\n"));
+  expect(second).toBeTruthy();
+  expect(second).not.toBe(first);
+});
+
+test("restore requires all three pairing fields", async () => {
+  const app = await open(".");
+  expect(app.texts()).toContain("Or restore from another device");
+  await app.type("id:restore-url", "http://127.0.0.1:9");
+  await app.press("Restore vault");
+  expect(app.texts()).toContain("Enter the server URL, vault ID and token.");
+  expect(app.texts()).toContain("Create your vault");
+});

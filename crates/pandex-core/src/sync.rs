@@ -248,6 +248,7 @@ pub enum SyncState {
 pub enum SyncPhase {
     Pull,
     Push,
+    Rotate,
 }
 
 /// Why a sync round failed. `Network`, `Server`, `Conflict` and `Storage`
@@ -307,6 +308,28 @@ pub enum SyncAction {
         if_match: u64,
         blob: Vec<u8>,
     },
+    /// Replace the server's token hash (old-token auth). The new token
+    /// itself never goes to the server — only its SHA-256 hash.
+    RotateToken {
+        server_url: String,
+        vault_id: String,
+        token: String,
+        new_token_hash: String,
+    },
+}
+
+/// The outcome of a [`SyncAction::RotateToken`], fed back by the caller.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SyncRotateResult {
+    Ok,
+    Err(SyncErrorKind),
+}
+
+/// The non-secret configuration projection for the UI (never the token).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SyncConfigView {
+    pub server_url: String,
+    pub vault_id: String,
 }
 
 /// The outcome of a [`SyncAction::Fetch`], fed back by the caller.
@@ -360,6 +383,8 @@ pub(crate) struct SyncEngine {
     phase: Option<SyncPhase>,
     attempts: u32,
     push_blob: Option<Vec<u8>>,
+    /// The new capability token awaiting a confirmed rotation.
+    rotate: Option<String>,
     error: Option<SyncErrorKind>,
     retry_at: Option<u64>,
     failures: u32,
@@ -391,6 +416,7 @@ impl SyncEngine {
         self.phase = None;
         self.push_blob = None;
         self.attempts = 0;
+        self.rotate = None;
     }
 
     fn succeed(&mut self, now: u64) {
@@ -571,6 +597,16 @@ impl Core {
         self.sync.error = None;
         self.sync.retry_at = None;
         self.sync.attempts = 0;
+        if let Some(new_token) = self.sync.rotate.as_ref() {
+            let config = self.sync.config.as_ref()?;
+            self.sync.phase = Some(SyncPhase::Rotate);
+            return Some(SyncAction::RotateToken {
+                server_url: config.server_url.clone(),
+                vault_id: config.vault_id.clone(),
+                token: config.token.clone(),
+                new_token_hash: image_hash(new_token.as_bytes()),
+            });
+        }
         self.sync.phase = Some(SyncPhase::Pull);
         self.sync.fetch_action()
     }
@@ -795,6 +831,73 @@ impl Core {
                 None
             }
         }
+    }
+
+    /// Request a token rotation (revocation): generate a new capability
+    /// token and queue a rotate round. Returns the new pairing material for
+    /// the UI to display/copy; the old token stays valid until the server
+    /// confirms the rotation, and other devices must re-pair afterwards.
+    /// Requires an unlocked, configured core.
+    pub fn rotate_token(&mut self) -> Result<SyncPairing, Error> {
+        if self.unlocked.is_none() || self.sync.config.is_none() {
+            return Err(Error::Locked);
+        }
+        let mut token = Zeroizing::new([0u8; 32]);
+        crypto::random_bytes(token.as_mut())?;
+        let new_token = hex(&*token);
+        let config = self.sync.config.as_ref().expect("checked above");
+        let pairing = SyncPairing {
+            server_url: config.server_url.clone(),
+            vault_id: config.vault_id.clone(),
+            token: new_token.clone(),
+        };
+        self.sync.rotate = Some(new_token);
+        self.sync.manual = true;
+        self.sync.error = None;
+        self.sync.retry_at = None;
+        Ok(pairing)
+    }
+
+    /// Feed a rotate outcome back. On success the new token replaces the
+    /// stored one; on failure the old token remains valid and the pending
+    /// rotation is canceled. Stale results are ignored.
+    pub fn sync_rotated(&mut self, now: u64, result: SyncRotateResult) {
+        if self.sync.phase != Some(SyncPhase::Rotate) {
+            return;
+        }
+        match result {
+            SyncRotateResult::Ok => {
+                let Some(new_token) = self.sync.rotate.take() else {
+                    self.sync.fail(SyncErrorKind::Storage, now);
+                    return;
+                };
+                let old_token = self.sync.config.as_ref().map(|c| c.token.clone());
+                if let Some(config) = self.sync.config.as_mut() {
+                    config.token = new_token;
+                }
+                if self.sync.save_config().is_err() {
+                    // Revert the in-memory token so it matches the persisted
+                    // configuration (the old token is still the valid one).
+                    if let (Some(config), Some(old)) = (self.sync.config.as_mut(), old_token) {
+                        config.token = old;
+                    }
+                    self.sync.fail(SyncErrorKind::Storage, now);
+                    return;
+                }
+                self.sync.succeed(now);
+            }
+            SyncRotateResult::Err(kind) => {
+                self.sync.fail(kind, now);
+            }
+        }
+    }
+
+    /// The non-secret configuration projection for the UI (never the token).
+    pub fn sync_config_view(&self) -> Option<SyncConfigView> {
+        self.sync.config.as_ref().map(|config| SyncConfigView {
+            server_url: config.server_url.clone(),
+            vault_id: config.vault_id.clone(),
+        })
     }
 
     /// Whether local changes are waiting to be pushed: the current image
@@ -1039,7 +1142,9 @@ mod tests {
 
     // ---- slice ②: state machine (mock transport = direct result injection) ----
 
-    use super::{SyncAction, SyncErrorKind, SyncFetchResult, SyncPushResult, SyncState};
+    use super::{
+        SyncAction, SyncErrorKind, SyncFetchResult, SyncPushResult, SyncRotateResult, SyncState,
+    };
     use crate::crypto::{self, NONCE_LEN, SALT_LEN, VEK_LEN};
     use crate::format::{self, TAG_LEN, VaultImage};
     use crate::{Core, EntryDraft, Error, KdfParams, MemoryStore, WrappedVek};
@@ -1775,5 +1880,100 @@ mod tests {
             &dup,
             &content(vec![entry("a", 10, "pa")], vec![])
         ));
+    }
+
+    // ---- slice ④: token rotation ----
+
+    #[test]
+    fn rotate_roundtrip_swaps_token() {
+        let mut core = synced_core();
+        first_upload(&mut core, 1_000);
+        // Capture the old token from a clean pull round.
+        let old_token = match core.sync_tick(1_100).unwrap() {
+            SyncAction::Fetch { token, .. } => token,
+            _ => panic!("expected fetch"),
+        };
+        let blob = core.raw.clone().unwrap();
+        assert!(
+            core.sync_fetched(1_100, SyncFetchResult::Ok { version: 1, blob })
+                .is_none()
+        );
+
+        let pairing = core.rotate_token().unwrap();
+        assert_ne!(pairing.token, old_token);
+        assert_eq!(pairing.token.len(), 64);
+        match core.sync_tick(1_101).unwrap() {
+            SyncAction::RotateToken {
+                token,
+                new_token_hash,
+                ..
+            } => {
+                assert_eq!(token, old_token);
+                assert_eq!(new_token_hash, super::image_hash(pairing.token.as_bytes()));
+            }
+            _ => panic!("expected rotate"),
+        }
+        core.sync_rotated(1_101, SyncRotateResult::Ok);
+        assert_eq!(core.snapshot().sync.state, SyncState::Idle);
+        // The next round authenticates with the NEW token.
+        core.sync_now();
+        match core.sync_tick(1_102).unwrap() {
+            SyncAction::Fetch { token, .. } => assert_eq!(token, pairing.token),
+            _ => panic!("expected fetch"),
+        }
+    }
+
+    #[test]
+    fn rotate_failure_keeps_old_token() {
+        let mut core = synced_core();
+        first_upload(&mut core, 1_000);
+        let pairing = core.rotate_token().unwrap();
+        assert!(matches!(
+            core.sync_tick(1_100),
+            Some(SyncAction::RotateToken { .. })
+        ));
+        core.sync_rotated(1_100, SyncRotateResult::Err(SyncErrorKind::Auth));
+        assert_eq!(core.snapshot().sync.last_error, Some(SyncErrorKind::Auth));
+        // Rotation canceled: a manual round fetches with the OLD token.
+        core.sync_now();
+        match core.sync_tick(1_101).unwrap() {
+            SyncAction::Fetch { token, .. } => assert_ne!(token, pairing.token),
+            _ => panic!("expected fetch"),
+        }
+    }
+
+    #[test]
+    fn rotate_requires_unlock_and_config() {
+        let mut core = synced_core();
+        core.lock();
+        assert_eq!(core.rotate_token(), Err(Error::Locked));
+        let mut plain = vault_core();
+        assert_eq!(plain.rotate_token(), Err(Error::Locked));
+    }
+
+    #[test]
+    fn lock_cancels_pending_rotate() {
+        let mut core = synced_core();
+        first_upload(&mut core, 1_000);
+        core.rotate_token().unwrap();
+        core.lock();
+        core.unlock(PW).unwrap();
+        assert!(matches!(
+            core.sync_tick(1_100),
+            Some(SyncAction::Fetch { .. })
+        ));
+    }
+
+    #[test]
+    fn config_view_hides_token() {
+        let mut core = vault_core();
+        assert!(core.sync_config_view().is_none());
+        core.set_sync_store(Box::new(MemoryStore::new()));
+        let pairing = core.enable_sync("http://127.0.0.1:8080").unwrap();
+        let view = core.sync_config_view().unwrap();
+        assert_eq!(view.server_url, pairing.server_url);
+        assert_eq!(view.vault_id, pairing.vault_id);
+        core.disable_sync().unwrap();
+        assert!(core.sync_config_view().is_none());
     }
 }

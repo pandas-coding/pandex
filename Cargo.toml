@@ -14,6 +14,9 @@ env_logger = "0.11"
 pandex-core = { path = "crates/pandex-core" }
 pandex-native-protocol = { path = "crates/pandex-native-protocol" }
 serde_json = "1.0.154"
+# P12 sync transport: blocking HTTP + rustls on a background thread. Already
+# in the lock via nsh (which itself cross-compiles it for Android).
+ureq = "3"
 zeroize = "1.9"
 
 [target.'cfg(target_os = "linux")'.dependencies]

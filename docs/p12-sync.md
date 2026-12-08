@@ -1,8 +1,9 @@
 # P12 同步立项细化（本地优先，端到端加密）
 
-状态：**2026-12-07 立项定稿**（四项决策经用户确认）；**切片①②③ 完成**
-（格式 v2 + tombstone + merge；同步状态机 + 动作/结果运输接缝；
-axum 服务端 + 部署文档），切片④（app 接线 + 双 Android 手测）未开工。
+状态：**2026-12-07 立项定稿**（四项决策经用户确认）；**切片①②③④ 代码
+完成**（格式 v2 + tombstone + merge；同步状态机 + 动作/结果运输接缝；
+axum 服务端 + 部署文档；app 接线 + ureq transport + rotate）。
+**双 Android 端到端手测延后**（用户暂无第二台设备），P12 验收未闭环。
 边界来源：[roadmap.md](roadmap.md) P12 小节；威胁模型评审见
 [threat-model.md](threat-model.md)「P12 同步信任边界」。
 
@@ -139,10 +140,11 @@ HTTP 原生 CAS——裸二进制 body + `ETag`/`If-Match` 版本头（零编码
   + VPS systemd + Caddy TLS + curl 冒烟。公网必须 HTTPS；客户端允许
   `http://`（LAN 手测）但 UI 警示「传输未加密」——内容仍端到端加密，
   风险限于令牌可被嗅探（见 threat-model）。
-- HTTP 客户端（app 层 transport 实现，切片④）：约束 = 纯 Rust + rustls、
-  阻塞式 + 后台线程（P8 Windows 生物识别线程同款模式，core/app 不引入
-  异步运行时）、Android 交叉编译友好；候选 ureq，实现期验证版本与依赖。
-  core 侧 rotate-token 动作与 UI 亦在切片④（服务端端点已就绪）。
+- HTTP 客户端（切片④ 已实现，`src/sync_transport.rs`）：**ureq 3.5.2**
+  （已在锁内，nsh 引入）+ rustls/ring，阻塞式 + 后台线程 + mpsc（P8 同款，
+  core/app 不引入异步运行时）；`http_status_as_error(false)` 保 409 body
+  可读；Android arm64 交叉编译已验证（nsh package 链）。core 侧
+  rotate-token 动作/结果与同步设置 UI 亦已落地（切片④）。
 
 ## 配对 / 撤销 / 改密流程
 

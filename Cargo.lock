@@ -2721,6 +2721,7 @@ dependencies = [
  "pollster",
  "serde_json",
  "tokio",
+ "ureq",
  "url",
  "windows",
  "zeroize",

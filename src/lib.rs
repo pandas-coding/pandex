@@ -18,7 +18,8 @@ use nsh_core::element::{AutoFill, input};
 use nsh_core::platform::Lifecycle;
 use nsh_core::prelude::*;
 use pandex_core::{
-    Core, EntryDraft, EntrySummary, Error, FileStore, MemoryStore, Snapshot, VaultStore,
+    Core, EntryDraft, EntrySummary, Error, FileStore, MemoryStore, Snapshot, SyncErrorKind,
+    SyncPhase, SyncSnapshot, SyncState, VaultStore,
 };
 use zeroize::Zeroize;
 #[cfg(windows)]
@@ -30,6 +31,7 @@ mod biometric;
 mod ipc;
 #[cfg(any(windows, test))]
 mod ipc_dispatch;
+mod sync_transport;
 
 #[native_module("pandex/native")]
 fn native(registry: &mut Registry) {
@@ -40,6 +42,8 @@ struct AppState {
     core: Rc<RefCell<Core>>,
     snapshot: Signal<Snapshot>,
     entries: Signal<Vec<EntrySummary>>,
+    /// The configured sync server URL (non-secret projection for the UI).
+    sync_server: Signal<String>,
 }
 
 /// Root Pandex screen exported to NSH and TSX.
@@ -56,14 +60,22 @@ pub fn App() -> impl IntoElement {
     let biometric_host = data_path
         .as_ref()
         .map(|dir| Rc::new(biometric::Biometric::start(dir)));
-    let store: Box<dyn VaultStore> = match data_path {
+    let store: Box<dyn VaultStore> = match &data_path {
         Some(dir) => Box::new(FileStore::new(dir.join("vault.pandex"))),
         None => Box::new(MemoryStore::new()),
     };
+    // P12 sync: the configuration store sits next to the vault (sync.json).
+    let sync_store: Box<dyn VaultStore> = match &data_path {
+        Some(dir) => Box::new(FileStore::new(dir.join("sync.json"))),
+        None => Box::new(MemoryStore::new()),
+    };
+    let mut core = Core::new(store).expect("load vault");
+    core.set_sync_store(sync_store);
     let state = Rc::new(AppState {
-        core: Rc::new(RefCell::new(Core::new(store).expect("load vault"))),
+        core: Rc::new(RefCell::new(core)),
         snapshot: signal(Core::new(Box::new(MemoryStore::new())).unwrap().snapshot()),
         entries: signal(Vec::new()),
+        sync_server: signal(String::new()),
     });
 
     // Unlock / create password (the two screens are mutually exclusive).
@@ -95,6 +107,13 @@ pub fn App() -> impl IntoElement {
     let browser_request = signal(Option::<BrowserRequest>::None);
     #[cfg(windows)]
     let browser_pending: Rc<RefCell<Option<ipc::Pending>>> = Rc::new(RefCell::new(None));
+    // P12 sync: the enable/restore forms and the pairing display. The
+    // pairing string carries the capability token — wiped on lock with the
+    // other secrets.
+    let sync_url = signal(String::new());
+    let sync_vid = signal(String::new());
+    let sync_tok = signal(String::new());
+    let sync_pairing = signal(String::new());
 
     let refresh: Rc<dyn Fn()> = {
         let state = Rc::clone(&state);
@@ -102,6 +121,11 @@ pub fn App() -> impl IntoElement {
             let core = state.core.borrow();
             state.snapshot.set(core.snapshot());
             state.entries.set(core.entries());
+            state.sync_server.set(
+                core.sync_config_view()
+                    .map(|v| v.server_url)
+                    .unwrap_or_default(),
+            );
         })
     };
     // Seed the initial snapshot from the real core (has_vault drives the branch).
@@ -114,7 +138,8 @@ pub fn App() -> impl IntoElement {
         let core = Rc::clone(&state.core);
         Rc::new(move || core.borrow_mut().record_activity(now_secs()))
     };
-    // Wipe every plaintext-bearing input: master password and entry form.
+    // Wipe every plaintext-bearing input: master password, entry form and
+    // the sync pairing material (it carries the capability token).
     let clear_secrets: Rc<dyn Fn()> = Rc::new(move || {
         password.set(String::new());
         confirm.set(String::new());
@@ -125,6 +150,10 @@ pub fn App() -> impl IntoElement {
         f_username.set(String::new());
         f_password.set(String::new());
         f_url.set(String::new());
+        sync_url.set(String::new());
+        sync_vid.set(String::new());
+        sync_tok.set(String::new());
+        sync_pairing.set(String::new());
     });
     #[cfg(windows)]
     if browser_ipc_enabled {
@@ -250,6 +279,45 @@ pub fn App() -> impl IntoElement {
         set_interval(Duration::from_secs(1), move || {
             if state.core.borrow_mut().tick(now_secs()) {
                 clear_secrets();
+                refresh();
+            }
+        });
+    }
+    // P12 sync: the HTTP worker runs on a background thread (the P8
+    // pattern); this poll feeds its results back into the core's
+    // action/result loop and drives sync_tick. The core stays network-free
+    // and single-threaded; only this module touches the network.
+    let transport = Rc::new(sync_transport::Transport::start());
+    {
+        let state = Rc::clone(&state);
+        let refresh = Rc::clone(&refresh);
+        let transport = Rc::clone(&transport);
+        set_interval(Duration::from_millis(200), move || {
+            let now = now_secs();
+            let mut changed = false;
+            while let Ok(outcome) = transport.outcomes.try_recv() {
+                let next = {
+                    let mut core = state.core.borrow_mut();
+                    match outcome {
+                        sync_transport::SyncOutcome::Fetched(r) => core.sync_fetched(now, r),
+                        sync_transport::SyncOutcome::Pushed(r) => core.sync_pushed(now, r),
+                        sync_transport::SyncOutcome::Rotated(r) => {
+                            core.sync_rotated(now, r);
+                            None
+                        }
+                    }
+                };
+                if let Some(action) = next {
+                    transport.send(action);
+                }
+                changed = true;
+            }
+            let action = state.core.borrow_mut().sync_tick(now);
+            if let Some(action) = action {
+                transport.send(action);
+                changed = true;
+            }
+            if changed {
                 refresh();
             }
         });
@@ -704,6 +772,112 @@ pub fn App() -> impl IntoElement {
         })
     };
 
+    // P12 sync commands. The shell only forwards events and renders; the
+    // core owns every decision (pairing generation, merge, CAS, rollback).
+    let sync_enable: Rc<dyn Fn()> = {
+        let core = Rc::clone(&state.core);
+        let refresh = Rc::clone(&refresh);
+        let touch = Rc::clone(&touch);
+        Rc::new(move || {
+            touch();
+            let url = sync_url.get().trim().to_owned();
+            if url.is_empty() {
+                error.set("Enter the server URL.".to_owned());
+                return;
+            }
+            let result = core.borrow_mut().enable_sync(&url);
+            match result {
+                Ok(pairing) => {
+                    sync_pairing.set(format!(
+                        "{}\n{}\n{}",
+                        pairing.server_url, pairing.vault_id, pairing.token
+                    ));
+                    sync_url.set(String::new());
+                    error.set(String::new());
+                    refresh();
+                }
+                Err(e) => error.set(error_message(e)),
+            }
+        })
+    };
+    let sync_disable: Rc<dyn Fn()> = {
+        let core = Rc::clone(&state.core);
+        let refresh = Rc::clone(&refresh);
+        let touch = Rc::clone(&touch);
+        Rc::new(move || {
+            touch();
+            let result = core.borrow_mut().disable_sync();
+            match result {
+                Ok(()) => {
+                    sync_pairing.set(String::new());
+                    error.set(String::new());
+                    refresh();
+                }
+                Err(e) => error.set(error_message(e)),
+            }
+        })
+    };
+    let sync_now: Rc<dyn Fn()> = {
+        let core = Rc::clone(&state.core);
+        let touch = Rc::clone(&touch);
+        Rc::new(move || {
+            touch();
+            core.borrow_mut().sync_now();
+        })
+    };
+    let sync_rotate: Rc<dyn Fn()> = {
+        let core = Rc::clone(&state.core);
+        let refresh = Rc::clone(&refresh);
+        let touch = Rc::clone(&touch);
+        Rc::new(move || {
+            touch();
+            let result = core.borrow_mut().rotate_token();
+            match result {
+                Ok(pairing) => {
+                    sync_pairing.set(format!(
+                        "{}\n{}\n{}",
+                        pairing.server_url, pairing.vault_id, pairing.token
+                    ));
+                    error.set(String::new());
+                    refresh();
+                }
+                Err(e) => error.set(error_message(e)),
+            }
+        })
+    };
+    let sync_copy: Rc<dyn Fn()> = Rc::new(move || {
+        let pairing = sync_pairing.get();
+        if !pairing.is_empty() {
+            set_clipboard(pairing);
+        }
+    });
+    let sync_pair: Rc<dyn Fn()> = {
+        let core = Rc::clone(&state.core);
+        let refresh = Rc::clone(&refresh);
+        let touch = Rc::clone(&touch);
+        Rc::new(move || {
+            touch();
+            let url = sync_url.get().trim().to_owned();
+            let vid = sync_vid.get().trim().to_owned();
+            let tok = sync_tok.get().trim().to_owned();
+            if url.is_empty() || vid.is_empty() || tok.is_empty() {
+                error.set("Enter the server URL, vault ID and token.".to_owned());
+                return;
+            }
+            let result = core.borrow_mut().pair_sync(&url, &vid, &tok);
+            match result {
+                Ok(()) => {
+                    sync_url.set(String::new());
+                    sync_vid.set(String::new());
+                    sync_tok.set(String::new());
+                    error.set(String::new());
+                    refresh();
+                }
+                Err(e) => error.set(error_message(e)),
+            }
+        })
+    };
+
     let state_cond = Rc::clone(&state);
     view()
         .flex_1()
@@ -806,6 +980,11 @@ pub fn App() -> impl IntoElement {
                                 let browser_allow = Rc::clone(&browser_allow);
                                 let browser_deny = Rc::clone(&browser_deny);
                                 let browser_toggle = Rc::clone(&browser_toggle);
+                                let sync_enable = Rc::clone(&sync_enable);
+                                let sync_disable = Rc::clone(&sync_disable);
+                                let sync_now = Rc::clone(&sync_now);
+                                let sync_rotate = Rc::clone(&sync_rotate);
+                                let sync_copy = Rc::clone(&sync_copy);
                                 move || {
                                     let entries = state.entries;
                                     let open_edit = Rc::clone(&open_edit);
@@ -1064,6 +1243,32 @@ pub fn App() -> impl IntoElement {
                                                 )
                                             }
                                         }))
+                                        .child(when(move || !form_open.get(), {
+                                            let snapshot = state.snapshot;
+                                            let sync_server = state.sync_server;
+                                            let sync_enable = Rc::clone(&sync_enable);
+                                            let sync_disable = Rc::clone(&sync_disable);
+                                            let sync_now = Rc::clone(&sync_now);
+                                            let sync_rotate = Rc::clone(&sync_rotate);
+                                            let sync_copy = Rc::clone(&sync_copy);
+                                            let touch = Rc::clone(&touch);
+                                            move || {
+                                                sync_section(
+                                                    snapshot,
+                                                    sync_server,
+                                                    sync_url,
+                                                    sync_pairing,
+                                                    SyncControls {
+                                                        enable: Rc::clone(&sync_enable),
+                                                        disable: Rc::clone(&sync_disable),
+                                                        now: Rc::clone(&sync_now),
+                                                        rotate: Rc::clone(&sync_rotate),
+                                                        copy: Rc::clone(&sync_copy),
+                                                    },
+                                                    Rc::clone(&touch),
+                                                )
+                                            }
+                                        }))
                                 }
                             };
                             when(move || state_unlock.snapshot.get().is_locked, unlock_screen)
@@ -1073,6 +1278,8 @@ pub fn App() -> impl IntoElement {
                     .otherwise({
                         let create = Rc::clone(&create);
                         let touch = Rc::clone(&touch);
+                        let sync_pair = Rc::clone(&sync_pair);
+                        let restore_state = Rc::clone(&state);
                         move || {
                             view()
                                 .flex_1()
@@ -1118,6 +1325,58 @@ pub fn App() -> impl IntoElement {
                                 )
                                 .child(error_banner(error))
                                 .child(button("Create vault", true, true, Rc::clone(&create)))
+                                // P12 restore: pair with another device's vault.
+                                // The fetch runs while locked (ciphertext only);
+                                // once restored, the unlock screen takes over.
+                                .child(
+                                    text("Or restore from another device")
+                                        .text_size(px(14.0))
+                                        .text_color(move || theme().muted_foreground),
+                                )
+                                .child(field(
+                                    "restore-url",
+                                    "Server URL",
+                                    sync_url,
+                                    false,
+                                    Rc::clone(&sync_pair),
+                                    Rc::clone(&touch),
+                                ))
+                                .child(field(
+                                    "restore-vid",
+                                    "Vault ID",
+                                    sync_vid,
+                                    false,
+                                    Rc::clone(&sync_pair),
+                                    Rc::clone(&touch),
+                                ))
+                                .child(field(
+                                    "restore-tok",
+                                    "Sync token",
+                                    sync_tok,
+                                    false,
+                                    Rc::clone(&sync_pair),
+                                    Rc::clone(&touch),
+                                ))
+                                .child(button(
+                                    "Restore vault",
+                                    false,
+                                    true,
+                                    Rc::clone(&sync_pair),
+                                ))
+                                .child(when(
+                                    {
+                                        let restore_snapshot = restore_state.snapshot;
+                                        move || restore_snapshot.get().sync.configured
+                                    },
+                                    {
+                                        let snapshot = restore_state.snapshot;
+                                        move || {
+                                            text(move || sync_status_text(&snapshot.get().sync))
+                                                .text_size(px(14.0))
+                                                .text_color(move || theme().muted_foreground)
+                                        }
+                                    },
+                                ))
                         }
                     }),
                 ),
@@ -1294,6 +1553,132 @@ fn browser_toggle_row(enabled: Signal<bool>, toggle: Rc<dyn Fn()>) -> impl IntoE
 #[cfg(not(windows))]
 fn browser_toggle_row(_enabled: Signal<bool>, _toggle: Rc<dyn Fn()>) -> impl IntoElement {
     view()
+}
+
+/// The P12 sync status line (the shell renders; the core decides).
+fn sync_status_text(s: &SyncSnapshot) -> String {
+    if !s.configured {
+        return "Sync: Off".to_owned();
+    }
+    let mut line = match s.state {
+        SyncState::Idle => "Sync: Idle".to_owned(),
+        SyncState::Syncing => match s.phase {
+            Some(SyncPhase::Pull) => "Sync: Pulling…".to_owned(),
+            Some(SyncPhase::Push) => "Sync: Pushing…".to_owned(),
+            Some(SyncPhase::Rotate) => "Sync: Rotating token…".to_owned(),
+            None => "Sync: Syncing…".to_owned(),
+        },
+        SyncState::Error => format!("Sync: Error — {}", sync_error_text(s.last_error)),
+    };
+    if s.pending {
+        line.push_str(" · changes pending");
+    }
+    if s.conflicts > 0 {
+        line.push_str(&format!(" · {} conflict(s) auto-resolved", s.conflicts));
+    }
+    line
+}
+
+fn sync_error_text(kind: Option<SyncErrorKind>) -> &'static str {
+    match kind {
+        Some(SyncErrorKind::Network) => "network (offline?)",
+        Some(SyncErrorKind::Auth) => "token rejected; re-pair or rotate",
+        Some(SyncErrorKind::Server) => "server error",
+        Some(SyncErrorKind::Rollback) => "rollback rejected",
+        Some(SyncErrorKind::RemoteInvalid) => "remote vault rejected",
+        Some(SyncErrorKind::Conflict) => "conflict retries exhausted",
+        Some(SyncErrorKind::NotFound) => "no vault on the server",
+        Some(SyncErrorKind::Storage) => "local storage error",
+        None => "unknown",
+    }
+}
+
+/// The sync management actions, grouped to keep the render helper's
+/// signature small (the BrowserControls pattern).
+struct SyncControls {
+    enable: Rc<dyn Fn()>,
+    disable: Rc<dyn Fn()>,
+    now: Rc<dyn Fn()>,
+    rotate: Rc<dyn Fn()>,
+    copy: Rc<dyn Fn()>,
+}
+
+/// The sync settings block: status line, plain-HTTP warning, enable form or
+/// management buttons, and the pairing display with copy.
+fn sync_section(
+    snapshot: Signal<Snapshot>,
+    server: Signal<String>,
+    url: Signal<String>,
+    pairing: Signal<String>,
+    controls: SyncControls,
+    touch: Rc<dyn Fn()>,
+) -> impl IntoElement {
+    view()
+        .gap_3()
+        .child(
+            text(move || sync_status_text(&snapshot.get().sync))
+                .text_size(px(16.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().secondary_foreground),
+        )
+        .child(when(
+            move || snapshot.get().sync.configured && server.get().starts_with("http://"),
+            move || {
+                text("Transport not encrypted (LAN only) — content stays end-to-end encrypted.")
+                    .text_size(px(13.0))
+                    .text_color(move || theme().destructive)
+            },
+        ))
+        .child(
+            when(move || !snapshot.get().sync.configured, {
+                let enable = Rc::clone(&controls.enable);
+                let touch = Rc::clone(&touch);
+                move || {
+                    view()
+                        .gap_3()
+                        .child(field(
+                            "sync-url",
+                            "Server URL (https://…)",
+                            url,
+                            false,
+                            Rc::clone(&enable),
+                            Rc::clone(&touch),
+                        ))
+                        .child(button("Enable sync", true, true, Rc::clone(&enable)))
+                }
+            })
+            .otherwise({
+                let disable = Rc::clone(&controls.disable);
+                let sync_now = Rc::clone(&controls.now);
+                let rotate = Rc::clone(&controls.rotate);
+                let copy = Rc::clone(&controls.copy);
+                move || {
+                    view()
+                        .gap_3()
+                        .child(when(move || !pairing.get().is_empty(), {
+                            let copy = Rc::clone(&copy);
+                            move || {
+                                view()
+                                    .gap_2()
+                                    .child(
+                                        text(move || pairing.get())
+                                            .text_size(px(13.0))
+                                            .text_color(move || theme().muted_foreground),
+                                    )
+                                    .child(button("Copy pairing", false, true, Rc::clone(&copy)))
+                            }
+                        }))
+                        .child(
+                            view()
+                                .flex_row()
+                                .gap_2()
+                                .child(button("Sync now", false, false, Rc::clone(&sync_now)))
+                                .child(button("Rotate token", false, false, Rc::clone(&rotate)))
+                                .child(button("Disable sync", false, false, Rc::clone(&disable))),
+                        )
+                }
+            }),
+        )
 }
 
 /// Apply the Proton theme from `nsh.json` at runtime so every entry point —
