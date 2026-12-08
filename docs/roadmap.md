@@ -613,8 +613,16 @@ nsh package arm64 ✓（ureq/ring 交叉编译验证）、cargo ndk ffi .so ✓�
 gradle assembleDebug/assembleRelease/autofill lint ✓、APK 结构 2/2 ✓。
 提交 `119ba0c` 推送后 CI run **48082970095 三 job 全绿**（check 4m11s /
 browser-extension 12s / windows-package 22m45s，ureq 依赖边缓存未命中）。
-**双 Android 端到端手测延后**（用户暂无第二台设备；组网已定 portproxy，
-见 sync-server.md）——P12 验收未闭环，进度不打勾。
+**手测进展（2026-12-08）**：宿主机原有 SDK（C:\Programming\Android\
+android_sdks）完整，Pixel_7_Pro_API_34 模拟器经 WHPX 加速启动（Win10
+19045，零新安装）；arm64 APK 经 API 34 镜像 ARM 翻译层运行正常。
+**模拟器侧验收全过**（adb 自动化 + 服务器日志核对）：启用同步上传 v1
+（CAS 创建 + 令牌绑定）/ 添加条目推送 v2 / pm clear 模拟新设备 + 配对串
+恢复 + 主密码解锁条目重现 / 令牌轮换（POST rotate-token 200，新令牌
+后续认证通过）/ 删除 tombstone 推送 v3 / http 警示与状态行渲染。
+**剩余真双机项待 BVL-AN16 重连**：双向实时同步、离线补传、并发冲突
+LWW 展示（组网 portproxy 命令见 sync-server.md）——P12 验收未闭环，
+进度不打勾。
 
 ---
 
