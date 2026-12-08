@@ -582,7 +582,21 @@ fetch）、`Snapshot.sync` + `sync_conflicts()`。验证：fmt ✓、clippy
 首推 CI（run 47864677809）check 暴露采纳分支顺序依赖 flake：merge 按 id
 排序而远端 blob 保持插入序，Vec 相等比较依赖随机 id 顺序 → 改顺序无关
 `same_content` 比较 + 回归测试，原用例连跑 20 次全过；该 run 的
-windows-package IPC 冒烟步骤异常挂起超 24h，已取消。切片③④ 未开工。
+windows-package IPC 冒烟步骤异常挂起超 24h，已取消。修复提交 `50795fd`
+的 CI run **47866780507 三 job 全绿**，切片②闭环。
+
+**切片③ 完成（2026-12-08）**：新 crate `pandex-sync-server`（axum 0.8，
+workspace 成员；Cargo.lock 新增 axum/hyper/tower 等包）。线协议细化：
+裸二进制 body + ETag/If-Match CAS（替代立项 JSON sketch）；单文件 JSON
+存储（version/token_hash/base64 blob，原子 rename 提交）；创建绑定令牌
+哈希；SHA-256 常数时间比较、401 无 oracle；每库令牌桶（突发 30、2/s）；
+16 MiB 上限；最小日志；rotate-token / DELETE（破坏性重置须重配对）。
+12 个真实 HTTP 回环测试（创建/GET、CAS 冲突与版本单调、401、404/409、
+轮换、删库重建、413、400、429、重启持久化、ct_eq/校验）。部署文档
+[sync-server.md](sync-server.md)（WSL LAN portproxy/mirrored 两方案 +
+VPS systemd/Caddy TLS + curl 冒烟）。验证：fmt ✓、clippy --workspace
+--all-targets --locked -D warnings ✓、test ✓（core 106 / ffi 8 / app 16 /
+protocol 6 / sync-server 12）、nsh test 30/30 ✓。切片④ 未开工。
 
 ---
 

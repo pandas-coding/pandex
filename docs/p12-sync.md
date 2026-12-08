@@ -1,8 +1,8 @@
 # P12 同步立项细化（本地优先，端到端加密）
 
-状态：**2026-12-07 立项定稿**（四项决策经用户确认）；**切片①② 完成**
-（格式 v2 + tombstone + merge；同步状态机 + 动作/结果运输接缝），
-切片③④ 未开工。
+状态：**2026-12-07 立项定稿**（四项决策经用户确认）；**切片①②③ 完成**
+（格式 v2 + tombstone + merge；同步状态机 + 动作/结果运输接缝；
+axum 服务端 + 部署文档），切片④（app 接线 + 双 Android 手测）未开工。
 边界来源：[roadmap.md](roadmap.md) P12 小节；威胁模型评审见
 [threat-model.md](threat-model.md)「P12 同步信任边界」。
 
@@ -109,31 +109,40 @@ Windows 专项投入（保持不破坏即可）。
 - 门面（P9）：autofill 不同步，不暴露同步命令；`Snapshot.sync` 暂不进
   FFI 快照（VaultSnapshot 字段不变）。
 
-## 服务端：`crates/pandex-sync-server`（axum）
+## 服务端：`crates/pandex-sync-server`（axum，切片③ 已实现）
 
-最小不透明 blob 存储，无数据库：每库一个 blob 文件 + 元数据
-（version、token_hash），原子写（沿用 temp + rename 语义）。
+最小不透明 blob 存储，无数据库。**存储实现细化**：每库单个 JSON 文件
+（version、token_hash、base64 blob），一次 temp + rename 原子提交（避免
+blob/元数据双文件的崩溃中间态）；全局 async mutex 串行化读-改-写
+（自托管低流量足够）。**线协议细化**：立项稿 JSON `{version, blob}` 改为
+HTTP 原生 CAS——裸二进制 body + `ETag`/`If-Match` 版本头（零编码开销、
+无 base64 依赖上线；base64 仅用于静态存储）。
 
 | 端点 | 语义 |
 | --- | --- |
-| `GET /v1/vaults/{vault_id}` | bearer 认证；200 `{ version, blob }`；404 未初始化 |
-| `PUT /v1/vaults/{vault_id}` | body = blob，`If-Match: <version>`（0 = 创建）；200 `{ new_version }`；409 `{ current_version }`；413 超限 |
-| `POST /v1/vaults/{vault_id}/rotate-token` | 旧令牌认证，body = 新令牌哈希；轮换后旧令牌立即失效 |
-| `DELETE /v1/vaults/{vault_id}` | 认证后删库（撤销/测试用） |
+| `GET /v1/vaults/{id}` | bearer 认证；200 裸 blob + `ETag: "<version>"`；404 未初始化 |
+| `PUT /v1/vaults/{id}` | body = blob，`If-Match: "<version>"`（0 = 创建并绑定当前令牌哈希）；200 `{"new_version":N}` + ETag；409 `{"current_version":N}`（未知库 + 非 0 → 0）；413 超限；400 缺/坏 If-Match |
+| `POST /v1/vaults/{id}/rotate-token` | 旧令牌认证，body `{"new_token_hash":"<64hex>"}`；轮换后旧令牌立即失效 |
+| `DELETE /v1/vaults/{id}` | 认证后删库。**破坏性重置**：重建从版本 1 起、低于客户端 pin 会被判回滚，删库后各设备须重新配对 |
 
-- **认证**：`Authorization: Bearer <token>`；token 为 256-bit 随机高熵值，
-  服务器存 **SHA-256(token)**（高熵无需内存硬化），常数时间比较。
-  `vault_id` = 128-bit 随机 hex，资源标识（不可猜测，非秘密）。
-- **限制**：blob ≤ 16 MiB（防御性上限，密码库实际 KB 级）；每库简单令牌桶
-  限流；请求体上限；日志最小化（vault_id、状态码，不记内容与令牌）。
+- **认证**：`Authorization: Bearer <token>`；token 为 256-bit 随机高熵值
+  （64 位小写 hex），服务器存 **SHA-256(token)**（高熵无需内存硬化），
+  常数时间比较；错误响应统一 401 无 oracle。`vault_id` = 128-bit 随机 hex
+  （32 位），资源标识（不可猜测，非秘密）；创建绑定首个 PUT 的令牌哈希，
+  抢注风险已接受（threat-model）。
+- **限制**：blob ≤ 16 MiB（防御性上限，密码库实际 KB 级）；每库令牌桶
+  限流（突发 30、2 次/秒补充，429；内存态重启重置）；日志最小化
+  （method/path/status，不记内容与令牌）。
 - **版本单调**：CAS 保证 version 只增不减，配合客户端 pin 防回滚。
-- **部署**：单二进制 + 数据目录；文档覆盖 ① WSL 本机/LAN（双 Android 手测）
-  ② VPS + 反向代理 TLS（Caddy/nginx）+ systemd。公网必须 HTTPS；客户端
-  允许 `http://`（LAN 手测）但 UI 警示「传输未加密」——内容仍端到端加密，
+- **部署**：单二进制 + 数据目录（0700）；**部署文档已落地
+  [sync-server.md](sync-server.md)**——WSL LAN（portproxy / mirrored 两方案）
+  + VPS systemd + Caddy TLS + curl 冒烟。公网必须 HTTPS；客户端允许
+  `http://`（LAN 手测）但 UI 警示「传输未加密」——内容仍端到端加密，
   风险限于令牌可被嗅探（见 threat-model）。
-- HTTP 客户端（app 层 transport 实现）：约束 = 纯 Rust + rustls、阻塞式 +
-  后台线程（P8 Windows 生物识别线程同款模式，core/app 不引入异步运行时）、
-  Android 交叉编译友好；候选 ureq，实现期验证版本与依赖。
+- HTTP 客户端（app 层 transport 实现，切片④）：约束 = 纯 Rust + rustls、
+  阻塞式 + 后台线程（P8 Windows 生物识别线程同款模式，core/app 不引入
+  异步运行时）、Android 交叉编译友好；候选 ureq，实现期验证版本与依赖。
+  core 侧 rotate-token 动作与 UI 亦在切片④（服务端端点已就绪）。
 
 ## 配对 / 撤销 / 改密流程
 
