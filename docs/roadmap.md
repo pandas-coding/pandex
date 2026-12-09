@@ -653,7 +653,15 @@ test ✓（core 116 = 111 + 5 改密 / ffi 8 / app 16 / protocol 6 /
 sync-server 12）、nsh test 40/40 ✓（5 新改密用例）；Android 链：
 nsh package arm64 ✓ → jniLibs/assets 刷新 ✓ → cargo ndk ffi ✓ →
 gradle assembleDebug/assembleRelease/autofill lint ✓ → APK 结构 2/2 ✓。
-**Windows CI 待推送后回写；CI 绿后打勾 P12、记录 M5 达成。**
+提交 `96a635f`（改密功能 + 本验收记录）经用户同意推送 github/main
+（af3b11a..96a635f，远程哈希核对一致），CI run
+[48319654914](https://github.com/pandas-coding/pandex/actions/runs/48319654914)
+**三 job 全绿**（check 1m55s / browser-extension 8s / windows-package
+13m40s，仅已知 Node.js 20 弃用警告）。
+
+**结论**：P12 验收 1–4 全部通过（core 状态机测试、双设备端到端手测、
+部署文档、构建链回归 Android 本地 + Windows CI），进度打勾，
+**M5 达成**。P8 剩余 Windows Hello 真机手测按用户决定继续搁置。
 
 ---
 
@@ -674,7 +682,7 @@ gradle assembleDebug/assembleRelease/autofill lint ✓ → APK 结构 2/2 ✓。
 - [x] P9 UniFFI 门面（2026-12-01）
 - [x] P10 Android Autofill 真实接入（代码/自动化/构建链/真机服务流程/可视化填充与保存 ✓ 2026-12-01/02）
 - [x] P11 浏览器扩展 + Native Messaging（代码/自动化/构建链/Chrome+Firefox 手测 ✓ 2026-12-06）
-- [ ] P12 同步
+- [x] P12 同步（代码/自动化/构建链/双 Android 端到端手测 ✓ 2026-12-09，M5 达成）
 
 维护事项（可随任意阶段顺带）：CI actions 升级消除 Node.js 20 弃用警告；
 release 签名 keystore（P10 前必须）；NSH 升级评审（保持 0.6.1 锁定，除非单独评审）。
