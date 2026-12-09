@@ -620,9 +620,40 @@ android_sdks）完整，Pixel_7_Pro_API_34 模拟器经 WHPX 加速启动（Win1
 （CAS 创建 + 令牌绑定）/ 添加条目推送 v2 / pm clear 模拟新设备 + 配对串
 恢复 + 主密码解锁条目重现 / 令牌轮换（POST rotate-token 200，新令牌
 后续认证通过）/ 删除 tombstone 推送 v3 / http 警示与状态行渲染。
-**剩余真双机项待 BVL-AN16 重连**：双向实时同步、离线补传、并发冲突
-LWW 展示（组网 portproxy 命令见 sync-server.md）——P12 验收未闭环，
-进度不打勾。
+**验收记录（2026-12-09，双 Android 端到端手测全过）**：组合 = BVL-AN16
+真机（WiFi adb）+ 宿主机 Pixel_7_Pro_API_34 模拟器（WHPX，arm64 APK 经
+ARM 翻译层）；服务器 WSL 172.22.67.142:8080。真机组网走 **adb reverse
+tcp:8080**（免管理员 portproxy；portproxy 方案仍留部署文档供真实 LAN），
+模拟器直连 WSL IP。手测经 adb 自动化 + 服务器日志/版本文件核对：
+
+1. **配对恢复**：真机空库经配对串恢复（GET 200）→ 主密码解锁，Sync Idle。
+2. **双向实时同步**：真机加 PhoneSite→v4→模拟器出现；模拟器加
+   EmuSite→v5→真机出现（干净拉取原样采纳，无冗余 push）。
+3. **离线补传**：模拟器飞行模式加 OfflineSite→`Error — network ·
+   changes pending`→恢复网络补传 v6→真机到达。
+4. **并发冲突 LWW 展示**：真机改 PhoneSite 密码（v7）vs 模拟器离线改
+   同条目→合并 v8 后写胜出，双端显示 `1 conflict(s) auto-resolved`，
+   真机收敛到赢家值。
+5. **双向删除**：真机删 EmuSite→v9 tombstone→模拟器条目消失。
+6. **令牌轮换撤销**：真机 rotate 200；旧令牌 401/新令牌 200；模拟器
+   Auth 错误不自动重试；清空后经新配对串恢复重配对，条目完整。
+7. **改主密码传播**（功能同日实现补齐）：`Core::change_master_password`
+   （验证当前密码 + 重包裹同一 VEK）+ 库页折叠表单；真机改密→v10 直推
+   （version == pin 分支，不走采纳）→模拟器采纳新 wrap：旧密码拒绝、
+   新密码解锁、条目完整；真机改密后生物识别解锁仍可用（VEK 不变）。
+8. **重启互不干扰**：真机 reboot 后强制主密码（无生物识别按钮）→
+   解锁 rearm→同步配置存活→网络恢复后 Sync Idle。
+
+已知限制（记录在案）：撤销后重配对须清空本地 + 恢复（`pair_sync` 拒绝
+已有库）；改密未推送前远端出现更高版本会覆盖本地改密（blob 级 LWW
+既定语义，p12-sync.md/threat-model 已注明）。
+
+验证：fmt ✓、clippy --workspace --all-targets --locked -D warnings ✓、
+test ✓（core 116 = 111 + 5 改密 / ffi 8 / app 16 / protocol 6 /
+sync-server 12）、nsh test 40/40 ✓（5 新改密用例）；Android 链：
+nsh package arm64 ✓ → jniLibs/assets 刷新 ✓ → cargo ndk ffi ✓ →
+gradle assembleDebug/assembleRelease/autofill lint ✓ → APK 结构 2/2 ✓。
+**Windows CI 待推送后回写；CI 绿后打勾 P12、记录 M5 达成。**
 
 ---
 

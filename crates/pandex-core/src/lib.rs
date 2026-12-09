@@ -333,6 +333,54 @@ impl Core {
         Ok(())
     }
 
+    /// Change the master password: verify `current` against the stored wrap
+    /// (the AEAD tag gates it), then re-wrap the **same VEK** under a fresh
+    /// KEK/salt/nonce and persist. The VEK never changes, so platform-key
+    /// (biometric) wraps stay valid and synced devices keep decrypting; the
+    /// new wrap propagates on the next sync push and other devices adopt it
+    /// on merge. Requires unlocked; stays unlocked. Concurrent changes from
+    /// two devices resolve by blob-version LWW (docs/p12-sync.md).
+    pub fn change_master_password(
+        &mut self,
+        current: &str,
+        new_password: &str,
+    ) -> Result<(), Error> {
+        if current.is_empty() || new_password.is_empty() {
+            return Err(Error::EmptyPassword);
+        }
+        let unlocked = self.unlocked.as_ref().ok_or(Error::Locked)?;
+        let bytes = self.raw.as_ref().ok_or(Error::NoVault)?;
+        let wrapped = VaultImage::parse(bytes)?.wrapped;
+
+        let old_kek = crypto::derive_kek(current, &wrapped.salt, &wrapped.kdf)?;
+        crypto::unwrap_vek(&old_kek, &wrapped.nonce, &wrapped.ciphertext)?;
+
+        let kdf = KdfParams::default();
+        let mut salt = [0u8; SALT_LEN];
+        crypto::random_bytes(&mut salt)?;
+        let mut wrap_nonce = [0u8; NONCE_LEN];
+        crypto::random_bytes(&mut wrap_nonce)?;
+        let new_kek = crypto::derive_kek(new_password, &salt, &kdf)?;
+        let ciphertext = crypto::wrap_vek(&new_kek, &unlocked.vek, &wrap_nonce)?;
+        let new_wrapped = WrappedVek {
+            kdf,
+            salt: salt.to_vec(),
+            nonce: wrap_nonce.to_vec(),
+            ciphertext,
+        };
+
+        let image = seal(
+            &new_wrapped,
+            &unlocked.vek,
+            &unlocked.entries,
+            &unlocked.tombstones,
+        )?;
+        let new_bytes = image.to_bytes();
+        self.store.save(&new_bytes).map_err(|_| Error::Storage)?;
+        self.raw = Some(new_bytes);
+        Ok(())
+    }
+
     /// Export the VEK so the host can wrap a copy under a platform hardware
     /// key (Android Keystore, P8). Same-process host only: the VEK must never
     /// cross a process boundary. Requires the core to be unlocked; the caller
@@ -1810,6 +1858,93 @@ mod tests {
 
         let mut core = Core::new(Box::new(FileStore::new(path.clone()))).unwrap();
         assert_eq!(core.unlock(TEST_PASSWORD), Err(Error::InvalidPassword));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    // P12 acceptance: master-password change re-wraps the same VEK.
+
+    #[test]
+    fn change_password_keeps_vek_and_entries() {
+        let mut core = memory_core();
+        core.create_vault(TEST_PASSWORD).unwrap();
+        core.add_entry(draft("GitHub", "octocat", "s3cret"))
+            .unwrap();
+        let vek = core.vek_bytes().unwrap();
+
+        core.change_master_password(TEST_PASSWORD, "new horse")
+            .unwrap();
+        assert_eq!(core.vek_bytes().unwrap(), vek);
+        assert!(!core.snapshot().is_locked);
+
+        core.lock();
+        assert_eq!(core.unlock(TEST_PASSWORD), Err(Error::InvalidPassword));
+        core.unlock("new horse").unwrap();
+        assert_eq!(core.snapshot().item_count, 1);
+        assert_eq!(core.entries()[0].title, "GitHub");
+    }
+
+    #[test]
+    fn change_password_wrong_current_rejected() {
+        let mut core = memory_core();
+        core.create_vault(TEST_PASSWORD).unwrap();
+        assert_eq!(
+            core.change_master_password("wrong", "new horse"),
+            Err(Error::InvalidPassword)
+        );
+        // The stored image is untouched: the original password still works.
+        core.lock();
+        core.unlock(TEST_PASSWORD).unwrap();
+    }
+
+    #[test]
+    fn change_password_guards() {
+        let mut core = memory_core();
+        core.create_vault(TEST_PASSWORD).unwrap();
+        assert_eq!(
+            core.change_master_password(TEST_PASSWORD, ""),
+            Err(Error::EmptyPassword)
+        );
+        assert_eq!(
+            core.change_master_password("", "new horse"),
+            Err(Error::EmptyPassword)
+        );
+        core.lock();
+        assert_eq!(
+            core.change_master_password(TEST_PASSWORD, "new horse"),
+            Err(Error::Locked)
+        );
+    }
+
+    #[test]
+    fn change_password_upgrades_v1_and_keeps_tombstones() {
+        let dir = temp_dir("pwchange-v1");
+        let path = dir.join("vault.pandex");
+        let entries = vec![Entry {
+            id: "a".repeat(32),
+            title: "GitHub".to_owned(),
+            username: "octocat".to_owned(),
+            password: "s3cret".to_owned(),
+            urls: vec!["https://github.com".to_owned()],
+            notes: String::new(),
+            created_at: 1,
+            updated_at: 1,
+        }];
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(&path, seal_v1(TEST_PASSWORD, &entries)).unwrap();
+
+        let mut core = Core::new(Box::new(FileStore::new(path.clone()))).unwrap();
+        core.unlock(TEST_PASSWORD).unwrap();
+        core.delete_entry(&"a".repeat(32)).unwrap();
+        core.change_master_password(TEST_PASSWORD, "new horse")
+            .unwrap();
+        assert_eq!(image_version(&std::fs::read(&path).unwrap()), 2);
+        drop(core);
+
+        let mut reopened = Core::new(Box::new(FileStore::new(path.clone()))).unwrap();
+        assert_eq!(reopened.unlock(TEST_PASSWORD), Err(Error::InvalidPassword));
+        reopened.unlock("new horse").unwrap();
+        assert!(reopened.entries().is_empty());
+        assert_eq!(reopened.tombstones()[0].id, "a".repeat(32));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

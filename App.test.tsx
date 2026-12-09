@@ -369,3 +369,75 @@ test("restore requires all three pairing fields", async () => {
   expect(app.texts()).toContain("Enter the server URL, vault ID and token.");
   expect(app.texts()).toContain("Create your vault");
 });
+
+// P12 acceptance: master-password change re-wraps the same VEK. The core
+// covers the crypto and sync propagation; these cases assert the form
+// validation, the roundtrip and the lock wipe.
+test("change master password roundtrip", async () => {
+  const app = await open(".");
+  await createVault(app);
+  await app.press("Change master password");
+  await app.type("id:pw-current", "correct horse");
+  await app.type("id:pw-new", "new horse");
+  await app.type("id:pw-confirm", "new horse");
+  await app.press("Change password");
+  expect(app.texts()).not.toContain("Change password");
+  expect(app.texts()).toContain("Change master password");
+
+  await app.press("Lock");
+  await app.type("id:master-password", "new horse");
+  await app.press("Unlock");
+  expect(app.texts()).toContain("Vault");
+});
+
+test("old master password stops working after a change", async () => {
+  const app = await open(".");
+  await createVault(app);
+  await app.press("Change master password");
+  await app.type("id:pw-current", "correct horse");
+  await app.type("id:pw-new", "new horse");
+  await app.type("id:pw-confirm", "new horse");
+  await app.press("Change password");
+  await app.press("Lock");
+  await app.type("id:master-password", "correct horse");
+  await app.press("Unlock");
+  expect(app.texts()).toContain("Wrong password.");
+  expect(app.texts()).not.toContain("Vault");
+});
+
+test("change master password rejects mismatched confirmation", async () => {
+  const app = await open(".");
+  await createVault(app);
+  await app.press("Change master password");
+  await app.type("id:pw-current", "correct horse");
+  await app.type("id:pw-new", "new horse");
+  await app.type("id:pw-confirm", "different");
+  await app.press("Change password");
+  expect(app.texts()).toContain("New passwords do not match.");
+  expect(app.texts()).toContain("Change password");
+});
+
+test("change master password rejects a wrong current password", async () => {
+  const app = await open(".");
+  await createVault(app);
+  await app.press("Change master password");
+  await app.type("id:pw-current", "wrong");
+  await app.type("id:pw-new", "new horse");
+  await app.type("id:pw-confirm", "new horse");
+  await app.press("Change password");
+  expect(app.texts()).toContain("Wrong password.");
+  expect(app.texts()).toContain("Change password");
+});
+
+test("lock wipes the open change-password form", async () => {
+  const app = await open(".");
+  await createVault(app);
+  await app.press("Change master password");
+  await app.type("id:pw-current", "correct horse");
+  await app.type("id:pw-new", "new horse");
+  await app.press("Lock");
+  await app.type("id:master-password", "correct horse");
+  await app.press("Unlock");
+  expect(app.texts()).not.toContain("Current password");
+  expect(app.texts()).toContain("Change master password");
+});

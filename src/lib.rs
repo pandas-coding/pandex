@@ -114,6 +114,12 @@ pub fn App() -> impl IntoElement {
     let sync_vid = signal(String::new());
     let sync_tok = signal(String::new());
     let sync_pairing = signal(String::new());
+    // P12 acceptance: master-password change form. The core re-wraps the
+    // same VEK; these inputs carry passwords and are wiped on lock.
+    let pw_current = signal(String::new());
+    let pw_new = signal(String::new());
+    let pw_confirm = signal(String::new());
+    let pw_form_open = signal(false);
 
     let refresh: Rc<dyn Fn()> = {
         let state = Rc::clone(&state);
@@ -154,6 +160,10 @@ pub fn App() -> impl IntoElement {
         sync_vid.set(String::new());
         sync_tok.set(String::new());
         sync_pairing.set(String::new());
+        pw_current.set(String::new());
+        pw_new.set(String::new());
+        pw_confirm.set(String::new());
+        pw_form_open.set(false);
     });
     #[cfg(windows)]
     if browser_ipc_enabled {
@@ -878,6 +888,64 @@ pub fn App() -> impl IntoElement {
         })
     };
 
+    // P12 acceptance: master-password change. The core verifies the current
+    // password and re-wraps the same VEK; sync propagates the new wrap.
+    let pw_open: Rc<dyn Fn()> = {
+        let touch = Rc::clone(&touch);
+        Rc::new(move || {
+            touch();
+            pw_current.set(String::new());
+            pw_new.set(String::new());
+            pw_confirm.set(String::new());
+            error.set(String::new());
+            pw_form_open.set(true);
+        })
+    };
+    let pw_cancel: Rc<dyn Fn()> = {
+        let touch = Rc::clone(&touch);
+        Rc::new(move || {
+            touch();
+            pw_current.set(String::new());
+            pw_new.set(String::new());
+            pw_confirm.set(String::new());
+            error.set(String::new());
+            pw_form_open.set(false);
+        })
+    };
+    let pw_submit: Rc<dyn Fn()> = {
+        let core = Rc::clone(&state.core);
+        let refresh = Rc::clone(&refresh);
+        let touch = Rc::clone(&touch);
+        Rc::new(move || {
+            touch();
+            let current = pw_current.get();
+            let new_password = pw_new.get();
+            let confirm_new = pw_confirm.get();
+            if current.is_empty() || new_password.is_empty() {
+                error.set("Enter the current and new master passwords.".to_owned());
+                return;
+            }
+            if new_password != confirm_new {
+                error.set("New passwords do not match.".to_owned());
+                return;
+            }
+            let result = core
+                .borrow_mut()
+                .change_master_password(&current, &new_password);
+            match result {
+                Ok(()) => {
+                    pw_current.set(String::new());
+                    pw_new.set(String::new());
+                    pw_confirm.set(String::new());
+                    pw_form_open.set(false);
+                    error.set(String::new());
+                    refresh();
+                }
+                Err(e) => error.set(error_message(e)),
+            }
+        })
+    };
+
     let state_cond = Rc::clone(&state);
     view()
         .flex_1()
@@ -985,6 +1053,9 @@ pub fn App() -> impl IntoElement {
                                 let sync_now = Rc::clone(&sync_now);
                                 let sync_rotate = Rc::clone(&sync_rotate);
                                 let sync_copy = Rc::clone(&sync_copy);
+                                let pw_open = Rc::clone(&pw_open);
+                                let pw_cancel = Rc::clone(&pw_cancel);
+                                let pw_submit = Rc::clone(&pw_submit);
                                 move || {
                                     let entries = state.entries;
                                     let open_edit = Rc::clone(&open_edit);
@@ -1192,7 +1263,7 @@ pub fn App() -> impl IntoElement {
                                         ))
                                         .child(when(move || form_open.get(), form).otherwise(list))
                                         .child(when(
-                                            move || !form_open.get(),
+                                            move || !form_open.get() && !pw_form_open.get(),
                                             move || error_banner(error),
                                         ))
                                         .child(when(
@@ -1264,6 +1335,27 @@ pub fn App() -> impl IntoElement {
                                                         now: Rc::clone(&sync_now),
                                                         rotate: Rc::clone(&sync_rotate),
                                                         copy: Rc::clone(&sync_copy),
+                                                    },
+                                                    Rc::clone(&touch),
+                                                )
+                                            }
+                                        }))
+                                        .child(when(move || !form_open.get(), {
+                                            let pw_open = Rc::clone(&pw_open);
+                                            let pw_cancel = Rc::clone(&pw_cancel);
+                                            let pw_submit = Rc::clone(&pw_submit);
+                                            let touch = Rc::clone(&touch);
+                                            move || {
+                                                password_section(
+                                                    pw_form_open,
+                                                    pw_current,
+                                                    pw_new,
+                                                    pw_confirm,
+                                                    error,
+                                                    PasswordControls {
+                                                        open: Rc::clone(&pw_open),
+                                                        cancel: Rc::clone(&pw_cancel),
+                                                        submit: Rc::clone(&pw_submit),
                                                     },
                                                     Rc::clone(&touch),
                                                 )
@@ -1679,6 +1771,85 @@ fn sync_section(
                 }
             }),
         )
+}
+
+/// The master-password change actions (the SyncControls pattern).
+struct PasswordControls {
+    open: Rc<dyn Fn()>,
+    cancel: Rc<dyn Fn()>,
+    submit: Rc<dyn Fn()>,
+}
+
+/// The master-password change block: a toggle button opening a
+/// current/new/confirm form. The core re-wraps the same VEK, so biometric
+/// unlock stays valid and synced devices adopt the new wrap on merge.
+fn password_section(
+    form_open: Signal<bool>,
+    current: Signal<String>,
+    new_password: Signal<String>,
+    confirm: Signal<String>,
+    error: Signal<String>,
+    controls: PasswordControls,
+    touch: Rc<dyn Fn()>,
+) -> impl IntoElement {
+    when(move || form_open.get(), {
+        let submit = Rc::clone(&controls.submit);
+        let cancel = Rc::clone(&controls.cancel);
+        let touch = Rc::clone(&touch);
+        move || {
+            view()
+                .gap_3()
+                .child(
+                    text("Change master password")
+                        .text_size(px(16.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(move || theme().secondary_foreground),
+                )
+                .child(field(
+                    "pw-current",
+                    "Current password",
+                    current,
+                    true,
+                    Rc::clone(&submit),
+                    Rc::clone(&touch),
+                ))
+                .child(field(
+                    "pw-new",
+                    "New password",
+                    new_password,
+                    true,
+                    Rc::clone(&submit),
+                    Rc::clone(&touch),
+                ))
+                .child(field(
+                    "pw-confirm",
+                    "Confirm new password",
+                    confirm,
+                    true,
+                    Rc::clone(&submit),
+                    Rc::clone(&touch),
+                ))
+                .child(error_banner(error))
+                .child(button("Change password", true, true, Rc::clone(&submit)))
+                .child(view().items_center().child(button(
+                    "Cancel",
+                    false,
+                    false,
+                    Rc::clone(&cancel),
+                )))
+        }
+    })
+    .otherwise({
+        let open = Rc::clone(&controls.open);
+        move || {
+            view().child(button(
+                "Change master password",
+                false,
+                true,
+                Rc::clone(&open),
+            ))
+        }
+    })
 }
 
 /// Apply the Proton theme from `nsh.json` at runtime so every entry point —

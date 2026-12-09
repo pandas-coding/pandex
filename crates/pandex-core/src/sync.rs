@@ -1799,6 +1799,60 @@ mod tests {
     }
 
     #[test]
+    fn password_change_propagates_to_other_device() {
+        let mut a = synced_core();
+        a.add_entry(entry_draft("GitHub", "s3cret")).unwrap();
+        let blob1 = first_upload(&mut a, 1_000);
+        let mut b = restored_core(&blob1, 1, 1_500);
+
+        // a changes the master password: content unchanged, wrap refreshed,
+        // so the pending-hash check drives a direct push (no adopt path).
+        a.change_master_password(PW, "new horse").unwrap();
+        assert!(a.sync_pending());
+        assert!(matches!(a.sync_tick(2_000), Some(SyncAction::Fetch { .. })));
+        let action = a
+            .sync_fetched(
+                2_000,
+                SyncFetchResult::Ok {
+                    version: 1,
+                    blob: blob1.clone(),
+                },
+            )
+            .expect("push");
+        let blob2 = match action {
+            SyncAction::Push { if_match, blob, .. } => {
+                assert_eq!(if_match, 1);
+                blob
+            }
+            _ => panic!("expected push"),
+        };
+        assert_ne!(blob2, blob1);
+        assert!(
+            a.sync_pushed(2_000, SyncPushResult::Ok { new_version: 2 })
+                .is_none()
+        );
+
+        // b pulls v2 while clean: adopts the new wrap byte-for-byte.
+        assert!(matches!(b.sync_tick(3_000), Some(SyncAction::Fetch { .. })));
+        assert!(
+            b.sync_fetched(
+                3_000,
+                SyncFetchResult::Ok {
+                    version: 2,
+                    blob: blob2
+                }
+            )
+            .is_none()
+        );
+        b.lock();
+        assert_eq!(b.unlock(PW), Err(Error::InvalidPassword));
+        b.unlock("new horse").unwrap();
+        assert_eq!(b.snapshot().item_count, 1);
+        // The VEK never changed: both devices still share it.
+        assert_eq!(a.export_vek().unwrap(), b.export_vek().unwrap());
+    }
+
+    #[test]
     fn unconfigured_core_never_syncs() {
         let mut core = vault_core();
         assert!(!core.snapshot().sync.configured);

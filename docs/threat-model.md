@@ -280,7 +280,7 @@ unpacked ID，Firefox `browser_specific_settings.gecko.id`。安装/卸载走
 登录会话内的单个进程（与 P10 autofill 信任边界一致）；跨浏览器并发请求在单实例
 管道上串行，审批挂起期间另一浏览器的请求会超时回 `host_unavailable`。
 
-## P12 同步信任边界（2026-12-07 立项定稿，待实现验收）
+## P12 同步信任边界（2026-12-07 立项定稿；2026-12-09 实现验收通过）
 
 设计全文见 [p12-sync.md](p12-sync.md)。同步单位 = 整库加密 blob + 客户端
 条目级合并；认证 = 能力式 vault_id + 随机同步令牌；服务端 = 自托管 axum
@@ -306,7 +306,10 @@ unpacked ID，Firefox `browser_specific_settings.gecko.id`。安装/卸载走
 - **冲突与时钟**：条目级 LWW + tombstone，wall-clock 比较；同秒平局按记录
   字段固定全序确定性裁决（双向收敛，不依赖写入者身份元数据），条目对
   tombstone 同秒删除胜出。设备时钟偏移可能误判新旧——已接受限制，不引入
-  HLC。改主密码经 blob 版本 LWW 传播 WrappedVek；VEK 不变，数据不丢。
+  HLC。改主密码（2026-12-09 实现）须验证当前密码（wrap AEAD tag 门槛），
+  重包裹**同一 VEK** 后经 blob 版本 LWW 传播 WrappedVek；VEK 不变，数据
+  不丢，生物识别 wrap 不受影响。已接受限制：改密未推送前远端出现更高版本
+  时合并采纳远端 wrap（本地改密被覆盖）——建议改密单设备操作后立即同步。
 - **非目标不变**：已被完全控制的设备、侧信道、恶意 OS 内核；服务器 DoS
   不防（可用性不在机密性目标内）。
 
@@ -331,5 +334,6 @@ unpacked ID，Firefox `browser_specific_settings.gecko.id`。安装/卸载走
 - ~~后台 / 超时锁定策略细节~~：已于 P7 定稿（见上）。
 - ~~平台硬件密钥（Android Keystore）与生物识别~~：已于 P8 Android 定稿（见上）；
   Windows Hello 已实现（见上），待手测验收。
-- ~~同步范围与冲突策略~~：已于 P12 立项定稿（2026-12-07，见上「P12 同步
-  信任边界」与 [p12-sync.md](p12-sync.md)）；实现验收后回写证据。
+- ~~同步范围与冲突策略~~：已于 P12 立项定稿（2026-12-07）并于 2026-12-09
+  实现验收通过（双 Android 端到端手测全过，证据见 roadmap P12 验收记录与
+  [p12-sync.md](p12-sync.md)）。

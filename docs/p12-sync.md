@@ -3,7 +3,10 @@
 状态：**2026-12-07 立项定稿**（四项决策经用户确认）；**切片①②③④ 代码
 完成**（格式 v2 + tombstone + merge；同步状态机 + 动作/结果运输接缝；
 axum 服务端 + 部署文档；app 接线 + ureq transport + rotate）。
-**双 Android 端到端手测延后**（用户暂无第二台设备），P12 验收未闭环。
+**2026-12-09 双 Android 端到端验收通过**（BVL-AN16 真机 + 宿主机
+Pixel_7_Pro_API_34 模拟器，WSL 服务器；双向增改删/离线补传/冲突 LWW/
+轮换撤销/改密传播/重启 rearm 全过），改主密码功能同日实现补齐。
+证据见 [roadmap.md](roadmap.md) P12 验收记录。
 边界来源：[roadmap.md](roadmap.md) P12 小节；威胁模型评审见
 [threat-model.md](threat-model.md)「P12 同步信任边界」。
 
@@ -157,9 +160,16 @@ HTTP 原生 CAS——裸二进制 body + `ETag`/`If-Match` 版本头（零编码
   已有库的设备走「启用同步」上传路径。
 - **撤销/设备丢失**：轮换令牌（其余设备 Auth 失败 → 提示重新配对）；
   或 DELETE 删库。无服务端账号体系，撤销即能力失效。
-- **改主密码**：重包裹 VEK → persist → 下次同步传播新 WrappedVek；
-  其他设备合并后采纳。并发改密以 blob 版本 LWW（输家旧密码失效，须用
-  赢家新密码）；VEK 不变、数据不丢。文档建议改密单设备操作后同步。
+- **改主密码**（2026-12-09 实现）：`Core::change_master_password(current,
+  new)`——验证当前密码（wrap AEAD tag 门槛）→ 新 salt/nonce/KEK 重包裹
+  **同一 VEK** → persist（v2）。生物识别 wrap 不受影响（包裹同一 VEK）；
+  镜像哈希变化 → pending → 下次同步直推（version == pin 分支，不走采纳，
+  新 wrap 不会被远端旧 blob 冲掉）；其他设备拉取新版本时原样采纳新 wrap。
+  UI：库页「Change master password」折叠表单（当前/新/确认 + 校验），
+  锁定即清空。**已知限制**（blob 级 LWW 既定语义）：改密后未推送前若远端
+  出现更高版本，合并采纳远端 wrap → 本地改密被覆盖；故建议改密单设备
+  操作后立即同步。并发改密以 blob 版本 LWW（输家旧密码失效，须用赢家
+  新密码）；VEK 不变、数据不丢。
 
 ## 切片划分（每片独立可回归）
 
