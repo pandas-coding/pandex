@@ -391,7 +391,7 @@ pub(crate) struct SyncEngine {
     pub(crate) next_sync_at: u64,
     manual: bool,
     last_synced_at: Option<u64>,
-    conflicts: Vec<ConflictNote>,
+    pub(crate) conflicts: Vec<ConflictNote>,
 }
 
 impl SyncEngine {

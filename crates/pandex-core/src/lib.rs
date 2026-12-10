@@ -9,12 +9,14 @@
 
 #![forbid(unsafe_code)]
 
+mod backup;
 mod crypto;
 mod format;
 mod model;
 pub mod storage;
 mod sync;
 
+pub use backup::{PlaintextFormat, backup_filename};
 pub use model::{Entry, EntryDraft, EntrySummary, Tombstone, VaultContent};
 pub use storage::{FileStore, MemoryStore, VaultStore};
 pub use sync::{
