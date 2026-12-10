@@ -37,15 +37,19 @@
 - UI 两步：格式选择 → **风险警告确认卡**（明文可被任何拿到文件的人读取，
   建议导入目标后删除文件）。
 - 落盘路径安全：
-  - Android：core 写临时文件到 cache 目录（0600），宿主 SAF 拷贝到用户
-    选定位置后，app 侧**零化 + 删除**临时文件（无论成败）。
+  - Android：app 薄壳写临时文件到 cache 目录（创建即 0600），宿主 SAF 拷贝
+    到用户选定位置后，app 侧**零化 + 删除**临时文件（无论成败；锁定时同样
+    清理）。
   - 桌面：`pick_save_path` 直接写目标，无临时文件。
 - 明文缓冲用后零化（沿用 core Zeroize 纪律）；不写日志。
 
 ## 导入
 
-入口：列表屏「Import backup」→ NSH `pick_open_path`（Android SAF
-`ACTION_OPEN_DOCUMENT` 拷贝进 app 私有路径；桌面原生对话框）。
+入口：列表屏「Import backup」→ NSH `pick_files`（Android SAF
+`ACTION_OPEN_DOCUMENT`；桌面打开对话框）。**实现精化**：`pick_files` 直接
+回传文件字节（Android 后端同为已实现的 SAF 打开），免导入临时文件，且
+headless 测试可经 `app.onPick` 驱动（`pick_open_path`/`pick_paths` 无测试
+钩子）。需 nsh.json capabilities 增 `"picker": true`。
 
 1. **解析**：`VaultImage::parse` 接受 v1|v2（与现有读兼容一致）；非法文件
    报错不触碰当前库。
@@ -65,7 +69,7 @@
 | 操作 | 桌面（Linux/Windows/macOS） | Android |
 |---|---|---|
 | 导出（加密/明文） | `pick_save_path` + 写字节 | 宿主 SAF（见下） |
-| 导入 | `pick_open_path` | NSH `pick_open_path`（SAF 已实现 ✓） |
+| 导入 | `pick_files`（打开对话框，回字节） | NSH `pick_files`（SAF 已实现 ✓，回字节） |
 
 **Android 导出宿主通道**（NSH 0.9.0 无 SaveDialog 实现，源码实测；沿用
 生物识别/autofill 的宿主模式）：

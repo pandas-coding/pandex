@@ -441,3 +441,252 @@ test("lock wipes the open change-password form", async () => {
   expect(app.texts()).not.toContain("Current password");
   expect(app.texts()).toContain("Change master password");
 });
+
+// Backup & restore (docs/backup.md). The import fixture is a real encrypted
+// PANDEX v2 image generated with pandex-core: master password "backup horse",
+// one entry "FixtureBank" / "fixture-user" / "fixture-pw". Ciphertext only —
+// safe to commit, like the core's known-answer vectors.
+const BACKUP_FIXTURE_HEX =
+  "50414e4445580200004c00000200000001000000f87e86e30fb7aba14caed39ec09c0a50e947" +
+  "ef9210080348ba1ad5900adb06cf13965a9889687e0b30000000c3f8fc78243d5d0a0b654d54" +
+  "4253cd6000a0363d165ee785262665128d74b01ba1396f3ce00b82019317d277326a4cad3f14" +
+  "1def30d758344d5e9a29864f3562db5b85c55e69234e01010000be5fc4ce879fa6692e4a9094" +
+  "952830c8d40766690ab9f5a41808e6011dd52535bf158933e10e66719de9728f0a080a8f5549" +
+  "aae87a65f599dd2f81efe5cdb0704f7ff392f2b39f99068528dfe3a265510bc8448432ac36a2" +
+  "337aadf47bba75844a3b4ab9e7552b56e834307f8585a2ebead5563382f883edcc5af21b2034" +
+  "f34d2fe2889de6194e243bec3d59e758fd2661d51225fa34b3faf2a9ec07a1beeacf91c082cc" +
+  "9fd1212703dddbfdd6671a596f5c581d3c12fe87bb01b184f1cf9afa3ff635d3e699e50d9620" +
+  "487eab0e2635443ba3dea351a0b09e728563c7e2dd4c638e1091769f5fcd02306bfb571872ce" +
+  "f64d43eb4042b82aeb605ded8e80aaa9d5";
+
+function hexToBytes(hex: string): Uint8Array {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(hex.substring(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function pickFixture(app: App, bytes: Uint8Array = hexToBytes(BACKUP_FIXTURE_HEX)) {
+  app.onPick(() => [{ name: "backup.pandex", data: bytes }]);
+}
+
+test("backup section renders on the vault screen", async () => {
+  const app = await open(".");
+  await createVault(app);
+  expect(app.texts()).toContain("Backup & restore");
+  expect(app.texts()).toContain("Export encrypted backup");
+  expect(app.texts()).toContain("Export plaintext…");
+  expect(app.texts()).toContain("Import backup");
+});
+
+test("plaintext export walks format choice and risk confirmation", async () => {
+  const app = await open(".");
+  await createVault(app);
+  await app.press("Export plaintext…");
+  expect(app.texts()).toContain("Choose the plaintext format");
+  await app.press("CSV");
+  expect(app.texts()).toContain("Plaintext export is risky");
+  expect(app.texts()).toContain(
+    "Anyone who gets this file can read every password in it. Delete the file after importing it into the other manager.",
+  );
+  await app.press("Cancel");
+  expect(app.texts()).toContain("Export encrypted backup");
+  expect(app.texts()).not.toContain("Plaintext export is risky");
+
+  // Confirming closes the flow and hands the bytes to the save dialog.
+  // Headless never answers save dialogs, so the write itself is verified
+  // on the desktop and on device (slice ③), not here.
+  await app.press("Export plaintext…");
+  await app.press("JSON");
+  await app.press("Export plaintext");
+  expect(app.texts()).toContain("Export encrypted backup");
+  expect(app.texts()).not.toContain("Plaintext export is risky");
+});
+
+// Android has no save dialog: the export goes through the Kotlin host's SAF
+// channel (headless plays the host; platform "android" selects the channel).
+test("android export goes through the host SAF channel", async () => {
+  const app = await open(".", { platform: "android" });
+  await createVault(app);
+
+  await app.press("Export encrypted backup");
+  const encrypted = app
+    .openedUrls()
+    .find((u) => u.startsWith("pandex://host/export-file?path="));
+  expect(encrypted).toBeTruthy();
+  expect(encrypted).toContain("name=pandex-backup-");
+  expect(encrypted!.endsWith(".pandex")).toBe(true);
+
+  // A result without the launch token is ignored.
+  await app.openWithUrl("pandex://app/export-result?token=evil&ok=1");
+  expect(app.texts()).not.toContain("Backup saved.");
+
+  await app.openWithUrl("pandex://app/hello?token=t0k&available=0");
+  // A user cancel stays silent.
+  await app.openWithUrl(
+    "pandex://app/export-result?token=t0k&ok=0&code=canceled",
+  );
+  expect(app.texts()).not.toContain("Could not save the backup file.");
+  // A host failure surfaces.
+  await app.press("Export encrypted backup");
+  await app.openWithUrl("pandex://app/export-result?token=t0k&ok=0&code=io");
+  expect(app.texts()).toContain("Could not save the backup file.");
+  // Success reports and clears the error.
+  await app.press("Export encrypted backup");
+  await app.openWithUrl("pandex://app/export-result?token=t0k&ok=1");
+  expect(app.texts()).toContain("Backup saved.");
+  expect(app.texts()).not.toContain("Could not save the backup file.");
+});
+
+test("android plaintext export suggests csv and json filenames", async () => {
+  const app = await open(".", { platform: "android" });
+  await createVault(app);
+  await app.press("Export plaintext…");
+  await app.press("CSV");
+  await app.press("Export plaintext");
+  const csv = app
+    .openedUrls()
+    .find((u) => u.includes("name=pandex-plaintext-") && u.endsWith(".csv"));
+  expect(csv).toBeTruthy();
+
+  await app.press("Export plaintext…");
+  await app.press("JSON");
+  await app.press("Export plaintext");
+  const json = app
+    .openedUrls()
+    .find((u) => u.includes("name=pandex-plaintext-") && u.endsWith(".json"));
+  expect(json).toBeTruthy();
+});
+
+test("import replace restores the backup and relocks", async () => {
+  const app = await open(".");
+  await createVault(app);
+  await app.press("Add");
+  await app.type("id:entry-title", "GitHub");
+  await app.type("id:entry-password", "s3cret");
+  await app.press("Save");
+
+  pickFixture(app);
+  await app.press("Import backup");
+  await app.waitFor("id:backup-password");
+  await app.type("id:backup-password", "backup horse");
+  await app.press("Continue");
+  expect(app.texts()).toContain("Merge into this vault");
+  await app.press("Replace this vault");
+  expect(app.texts()).toContain("Replace this vault?");
+  await app.press("Replace vault");
+
+  // Relocked with the result banner; the backup's password takes over.
+  expect(app.texts()).toContain("Unlock your vault");
+  expect(app.texts()).toContain(
+    "Backup restored. Unlock with the backup's master password.",
+  );
+  await app.type("id:master-password", "correct horse");
+  await app.press("Unlock");
+  expect(app.texts()).toContain("Wrong password.");
+  await app.clear("id:master-password");
+  await app.type("id:master-password", "backup horse");
+  await app.press("Unlock");
+  expect(app.texts()).toContain("FixtureBank");
+  expect(app.texts()).not.toContain("GitHub");
+});
+
+test("import replace clears the sync pairing", async () => {
+  const app = await open(".");
+  await createVault(app);
+  await app.type("id:sync-url", "http://127.0.0.1:9");
+  await app.press("Enable sync");
+
+  pickFixture(app);
+  await app.press("Import backup");
+  await app.waitFor("id:backup-password");
+  await app.type("id:backup-password", "backup horse");
+  await app.press("Continue");
+  await app.press("Replace this vault");
+  await app.press("Replace vault");
+  await app.type("id:master-password", "backup horse");
+  await app.press("Unlock");
+  expect(app.texts()).toContain("Sync: Off");
+});
+
+test("import merge adds the backup entries to the current vault", async () => {
+  const app = await open(".");
+  await createVault(app);
+  await app.press("Add");
+  await app.type("id:entry-title", "GitHub");
+  await app.type("id:entry-password", "s3cret");
+  await app.press("Save");
+
+  pickFixture(app);
+  await app.press("Import backup");
+  await app.waitFor("id:backup-password");
+  await app.type("id:backup-password", "backup horse");
+  await app.press("Continue");
+  await app.press("Merge into this vault");
+  expect(app.texts()).toContain("Backup merged.");
+  expect(app.texts()).toContain("GitHub");
+  expect(app.texts()).toContain("FixtureBank");
+  // The current master password still unlocks the merged vault.
+  await app.press("Lock");
+  await app.type("id:master-password", "correct horse");
+  await app.press("Unlock");
+  expect(app.texts()).toContain("FixtureBank");
+});
+
+test("import rejects a wrong backup password and keeps the vault", async () => {
+  const app = await open(".");
+  await createVault(app);
+  await app.press("Add");
+  await app.type("id:entry-title", "GitHub");
+  await app.type("id:entry-password", "s3cret");
+  await app.press("Save");
+
+  pickFixture(app);
+  await app.press("Import backup");
+  await app.waitFor("id:backup-password");
+  await app.type("id:backup-password", "wrong password");
+  await app.press("Continue");
+  await app.press("Merge into this vault");
+  expect(app.texts()).toContain("Wrong backup password.");
+  // Back at the password card for a retry; the vault is untouched.
+  expect(app.texts()).toContain("Continue");
+  expect(app.texts()).toContain("GitHub");
+});
+
+test("import rejects a file that is no backup", async () => {
+  const app = await open(".");
+  await createVault(app);
+  pickFixture(app, new TextEncoder().encode("not a pandex vault"));
+  await app.press("Import backup");
+  await app.waitFor("id:backup-password");
+  await app.type("id:backup-password", "backup horse");
+  await app.press("Continue");
+  await app.press("Merge into this vault");
+  expect(app.texts()).toContain("That file is not a valid Pandex backup.");
+});
+
+test("import cancel returns to the entry actions", async () => {
+  const app = await open(".");
+  await createVault(app);
+  pickFixture(app);
+  await app.press("Import backup");
+  await app.waitFor("id:backup-password");
+  await app.press("Cancel");
+  expect(app.texts()).toContain("Import backup");
+  expect(app.texts()).not.toContain("Continue");
+});
+
+test("lock wipes the open import password card", async () => {
+  const app = await open(".");
+  await createVault(app);
+  pickFixture(app);
+  await app.press("Import backup");
+  await app.waitFor("id:backup-password");
+  await app.type("id:backup-password", "backup horse");
+  await app.press("Lock");
+  await app.type("id:master-password", "correct horse");
+  await app.press("Unlock");
+  expect(app.texts()).toContain("Import backup");
+  expect(app.texts()).not.toContain("Continue");
+});

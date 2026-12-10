@@ -10,20 +10,22 @@
 //! avatars, rounded inputs and full-width primary actions.
 
 use std::cell::RefCell;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
 use nsh_base::theme;
+use nsh_core::cache_dir;
 use nsh_core::element::{AutoFill, input};
-use nsh_core::platform::Lifecycle;
+use nsh_core::file_dialog::{FileFilter, SaveDialog};
+use nsh_core::picker::{FilePickRequest, PickedStatus};
+use nsh_core::platform::{Lifecycle, Os};
 use nsh_core::prelude::*;
 use pandex_core::{
-    Core, EntryDraft, EntrySummary, Error, FileStore, MemoryStore, Snapshot, SyncErrorKind,
-    SyncPhase, SyncSnapshot, SyncState, VaultStore,
+    Core, EntryDraft, EntrySummary, Error, FileStore, MemoryStore, PlaintextFormat, Snapshot,
+    SyncErrorKind, SyncPhase, SyncSnapshot, SyncState, VaultStore, backup_filename,
 };
-use zeroize::Zeroize;
-#[cfg(windows)]
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 #[cfg(any(windows, test))]
 mod biometric;
@@ -120,6 +122,19 @@ pub fn App() -> impl IntoElement {
     let pw_new = signal(String::new());
     let pw_confirm = signal(String::new());
     let pw_form_open = signal(false);
+    // Backup & restore (docs/backup.md). `bk_stage` drives the flow cards
+    // ("" idle / plain-format / plain-risk / import-password / import-choose
+    // / import-replace); `bk_bytes` holds the picked backup ciphertext and
+    // `bk_password` its master password — both wiped on lock. `bk_result`
+    // is a non-secret status line that survives the relock a replace
+    // causes, so the unlock screen can show it. `bk_pending` tracks the
+    // Android export temp file awaiting the host's SAF result.
+    let bk_stage = signal(String::new());
+    let bk_format = signal(String::new());
+    let bk_bytes = signal(Option::<Vec<u8>>::None);
+    let bk_password = signal(String::new());
+    let bk_result = signal(String::new());
+    let bk_pending = signal(Option::<(PathBuf, usize)>::None);
 
     let refresh: Rc<dyn Fn()> = {
         let state = Rc::clone(&state);
@@ -164,6 +179,13 @@ pub fn App() -> impl IntoElement {
         pw_new.set(String::new());
         pw_confirm.set(String::new());
         pw_form_open.set(false);
+        bk_stage.set(String::new());
+        bk_format.set(String::new());
+        bk_bytes.set(None);
+        bk_password.set(String::new());
+        let mut pending = bk_pending.get();
+        cleanup_export(&mut pending);
+        bk_pending.set(None);
     });
     #[cfg(windows)]
     if browser_ipc_enabled {
@@ -442,6 +464,19 @@ pub fn App() -> impl IntoElement {
                             error.set(biometric_error_message(&reason));
                         }
                     }
+                    "export-result" => {
+                        // The host copied the export temp file through SAF
+                        // (or failed): zeroize and remove it either way.
+                        let mut pending = bk_pending.get();
+                        cleanup_export(&mut pending);
+                        bk_pending.set(None);
+                        if param(&params, "ok").as_deref() == Some("1") {
+                            error.set(String::new());
+                            bk_result.set("Backup saved.".to_owned());
+                        } else if param(&params, "code").as_deref() != Some("canceled") {
+                            error.set("Could not save the backup file.".to_owned());
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -632,6 +667,7 @@ pub fn App() -> impl IntoElement {
                 Ok(()) => {
                     password.set(String::new());
                     error.set(String::new());
+                    bk_result.set(String::new());
                     // A master-password unlock re-arms the platform path
                     // after a reboot (the host clears its boot lock).
                     #[cfg(not(windows))]
@@ -946,6 +982,220 @@ pub fn App() -> impl IntoElement {
         })
     };
 
+    // Backup & restore commands (docs/backup.md). The core owns every
+    // decision (isolated backup unlock, replace/merge semantics); the shell
+    // drives the flow cards and the platform export channel.
+    let bk_export_encrypted: Rc<dyn Fn()> = {
+        let core = Rc::clone(&state.core);
+        let touch = Rc::clone(&touch);
+        Rc::new(move || {
+            touch();
+            bk_result.set(String::new());
+            match core.borrow().export_backup() {
+                Ok(bytes) => save_export(
+                    Zeroizing::new(bytes),
+                    backup_filename(now_secs()),
+                    "pandex",
+                    bk_result,
+                    error,
+                    bk_pending,
+                ),
+                Err(e) => error.set(error_message(e)),
+            }
+        })
+    };
+    let bk_open_plain: Rc<dyn Fn()> = {
+        let touch = Rc::clone(&touch);
+        Rc::new(move || {
+            touch();
+            bk_result.set(String::new());
+            error.set(String::new());
+            bk_stage.set("plain-format".to_owned());
+        })
+    };
+    let bk_pick_csv: Rc<dyn Fn()> = {
+        let touch = Rc::clone(&touch);
+        Rc::new(move || {
+            touch();
+            bk_format.set("csv".to_owned());
+            bk_stage.set("plain-risk".to_owned());
+        })
+    };
+    let bk_pick_json: Rc<dyn Fn()> = {
+        let touch = Rc::clone(&touch);
+        Rc::new(move || {
+            touch();
+            bk_format.set("json".to_owned());
+            bk_stage.set("plain-risk".to_owned());
+        })
+    };
+    let bk_plain_confirm: Rc<dyn Fn()> = {
+        let core = Rc::clone(&state.core);
+        let touch = Rc::clone(&touch);
+        Rc::new(move || {
+            touch();
+            let json = bk_format.get() == "json";
+            let format = if json {
+                PlaintextFormat::Json
+            } else {
+                PlaintextFormat::Csv
+            };
+            let ext = if json { "json" } else { "csv" };
+            match core.borrow().export_plaintext(format) {
+                Ok(bytes) => {
+                    bk_stage.set(String::new());
+                    save_export(
+                        bytes,
+                        format!("pandex-plaintext-{}.{ext}", now_secs()),
+                        ext,
+                        bk_result,
+                        error,
+                        bk_pending,
+                    );
+                }
+                Err(e) => error.set(error_message(e)),
+            }
+        })
+    };
+    let bk_cancel: Rc<dyn Fn()> = {
+        let touch = Rc::clone(&touch);
+        Rc::new(move || {
+            touch();
+            bk_stage.set(String::new());
+            bk_format.set(String::new());
+            bk_bytes.set(None);
+            bk_password.set(String::new());
+            error.set(String::new());
+        })
+    };
+    let bk_import: Rc<dyn Fn()> = {
+        let touch = Rc::clone(&touch);
+        Rc::new(move || {
+            touch();
+            bk_result.set(String::new());
+            error.set(String::new());
+            spawn(async move {
+                // The picker hands back the bytes directly (Android: SAF
+                // ACTION_OPEN_DOCUMENT; desktops: the open dialog), so no
+                // import temp file ever exists.
+                let request = FilePickRequest::new(false, 1)
+                    .filter(FileFilter::new("Pandex backup", ["pandex"]))
+                    .max_size(16 * 1024 * 1024);
+                let Some(file) = pick_files(request).await.into_iter().next() else {
+                    return; // cancelled
+                };
+                if file.status == PickedStatus::TooLarge {
+                    error.set("The backup file is too large.".to_owned());
+                    return;
+                }
+                bk_bytes.set(Some(file.data.to_vec()));
+                bk_password.set(String::new());
+                bk_stage.set("import-password".to_owned());
+            });
+        })
+    };
+    let bk_password_submit: Rc<dyn Fn()> = {
+        let touch = Rc::clone(&touch);
+        Rc::new(move || {
+            touch();
+            if bk_password.get().is_empty() {
+                error.set("Enter the backup's master password.".to_owned());
+                return;
+            }
+            error.set(String::new());
+            bk_stage.set("import-choose".to_owned());
+        })
+    };
+    let bk_merge: Rc<dyn Fn()> = {
+        let core = Rc::clone(&state.core);
+        let refresh = Rc::clone(&refresh);
+        let touch = Rc::clone(&touch);
+        Rc::new(move || {
+            touch();
+            let Some(bytes) = bk_bytes.get() else {
+                return;
+            };
+            let result = core.borrow_mut().import_merge(&bytes, &bk_password.get());
+            match result {
+                Ok(conflicts) => {
+                    let mut msg = "Backup merged.".to_owned();
+                    if !conflicts.is_empty() {
+                        msg.push_str(&format!(" {} conflict(s) auto-resolved.", conflicts.len()));
+                    }
+                    bk_result.set(msg);
+                    bk_stage.set(String::new());
+                    bk_bytes.set(None);
+                    bk_password.set(String::new());
+                    error.set(String::new());
+                    refresh();
+                }
+                Err(Error::InvalidPassword) => {
+                    error.set("Wrong backup password.".to_owned());
+                    bk_stage.set("import-password".to_owned());
+                }
+                Err(Error::Corrupt) => {
+                    error.set("That file is not a valid Pandex backup.".to_owned())
+                }
+                Err(e) => error.set(error_message(e)),
+            }
+        })
+    };
+    let bk_replace_open: Rc<dyn Fn()> = {
+        let touch = Rc::clone(&touch);
+        Rc::new(move || {
+            touch();
+            error.set(String::new());
+            bk_stage.set("import-replace".to_owned());
+        })
+    };
+    let bk_replace_confirm: Rc<dyn Fn()> = {
+        let core = Rc::clone(&state.core);
+        let refresh = Rc::clone(&refresh);
+        let clear_secrets = Rc::clone(&clear_secrets);
+        let bio_disable = Rc::clone(&bio_disable);
+        let touch = Rc::clone(&touch);
+        Rc::new(move || {
+            touch();
+            let Some(bytes) = bk_bytes.get() else {
+                return;
+            };
+            let result = core.borrow_mut().import_replace(&bytes, &bk_password.get());
+            match result {
+                Ok(()) => {
+                    // The restored vault has a different VEK: the host's
+                    // platform-key wrap of the old one must go.
+                    bio_disable();
+                    clear_secrets();
+                    bk_result.set(
+                        "Backup restored. Unlock with the backup's master password.".to_owned(),
+                    );
+                    refresh();
+                }
+                Err(Error::InvalidPassword) => {
+                    error.set("Wrong backup password.".to_owned());
+                    bk_stage.set("import-password".to_owned());
+                }
+                Err(Error::Corrupt) => {
+                    error.set("That file is not a valid Pandex backup.".to_owned())
+                }
+                Err(e) => error.set(error_message(e)),
+            }
+        })
+    };
+    let backup_controls = BackupControls {
+        export_encrypted: bk_export_encrypted,
+        open_plain: bk_open_plain,
+        pick_csv: bk_pick_csv,
+        pick_json: bk_pick_json,
+        plain_confirm: bk_plain_confirm,
+        cancel: bk_cancel,
+        import: bk_import,
+        password_submit: bk_password_submit,
+        merge: bk_merge,
+        replace_open: bk_replace_open,
+        replace_confirm: bk_replace_confirm,
+    };
+
     let body = move || {
         let state_cond = Rc::clone(&state);
         view()
@@ -982,6 +1232,7 @@ pub fn App() -> impl IntoElement {
                         let pw_open = Rc::clone(&pw_open);
                         let pw_cancel = Rc::clone(&pw_cancel);
                         let pw_submit = Rc::clone(&pw_submit);
+                        let backup_controls = backup_controls.clone();
                         move || {
                             let state_unlock = Rc::clone(&state);
                             let unlock_screen = {
@@ -1023,6 +1274,16 @@ pub fn App() -> impl IntoElement {
                                             Rc::clone(&touch),
                                         ))
                                         .child(error_banner(error))
+                                        .child(when(
+                                            move || !bk_result.get().is_empty(),
+                                            move || {
+                                                text(move || bk_result.get())
+                                                    .text_size(px(14.0))
+                                                    .text_color(move || {
+                                                        theme().muted_foreground
+                                                    })
+                                            },
+                                        ))
                                         .child(button("Unlock", true, true, Rc::clone(&unlock)))
                                         .child(when(
                                             move || {
@@ -1065,6 +1326,7 @@ pub fn App() -> impl IntoElement {
                                 let pw_open = Rc::clone(&pw_open);
                                 let pw_cancel = Rc::clone(&pw_cancel);
                                 let pw_submit = Rc::clone(&pw_submit);
+                                let backup_controls = backup_controls.clone();
                                 move || {
                                     let entries = state.entries;
                                     let open_edit = Rc::clone(&open_edit);
@@ -1366,6 +1628,20 @@ pub fn App() -> impl IntoElement {
                                                         cancel: Rc::clone(&pw_cancel),
                                                         submit: Rc::clone(&pw_submit),
                                                     },
+                                                    Rc::clone(&touch),
+                                                )
+                                            }
+                                        }))
+                                        .child(when(move || !form_open.get(), {
+                                            let controls = backup_controls.clone();
+                                            let touch = Rc::clone(&touch);
+                                            move || {
+                                                backup_section(
+                                                    bk_stage,
+                                                    bk_password,
+                                                    bk_result,
+                                                    error,
+                                                    controls.clone(),
                                                     Rc::clone(&touch),
                                                 )
                                             }
@@ -1871,6 +2147,336 @@ fn password_section(
     })
 }
 
+/// The backup flow actions (the SyncControls pattern).
+#[derive(Clone)]
+struct BackupControls {
+    export_encrypted: Rc<dyn Fn()>,
+    open_plain: Rc<dyn Fn()>,
+    pick_csv: Rc<dyn Fn()>,
+    pick_json: Rc<dyn Fn()>,
+    plain_confirm: Rc<dyn Fn()>,
+    cancel: Rc<dyn Fn()>,
+    import: Rc<dyn Fn()>,
+    password_submit: Rc<dyn Fn()>,
+    merge: Rc<dyn Fn()>,
+    replace_open: Rc<dyn Fn()>,
+    replace_confirm: Rc<dyn Fn()>,
+}
+
+/// The backup & restore block: three entry actions on the list screen and
+/// the flow cards they open (plaintext format choice, risk warning, backup
+/// password, replace/merge choice, destructive replace confirmation). The
+/// core decides every security-relevant step; the shell only renders.
+fn backup_section(
+    stage: Signal<String>,
+    password: Signal<String>,
+    result: Signal<String>,
+    error: Signal<String>,
+    controls: BackupControls,
+    touch: Rc<dyn Fn()>,
+) -> impl IntoElement {
+    view()
+        .gap_3()
+        .child(
+            text("Backup & restore")
+                .text_size(px(16.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(move || theme().secondary_foreground),
+        )
+        .child(when(move || stage.get().is_empty(), {
+            let controls = controls.clone();
+            move || {
+                view()
+                    .gap_3()
+                    .child(when(
+                        move || !result.get().is_empty(),
+                        move || {
+                            text(move || result.get())
+                                .text_size(px(14.0))
+                                .text_color(move || theme().muted_foreground)
+                        },
+                    ))
+                    .child(button(
+                        "Export encrypted backup",
+                        false,
+                        true,
+                        Rc::clone(&controls.export_encrypted),
+                    ))
+                    .child(button(
+                        "Export plaintext…",
+                        false,
+                        true,
+                        Rc::clone(&controls.open_plain),
+                    ))
+                    .child(button(
+                        "Import backup",
+                        false,
+                        true,
+                        Rc::clone(&controls.import),
+                    ))
+            }
+        }))
+        .child(when(move || stage.get() == "plain-format", {
+            let controls = controls.clone();
+            move || {
+                view()
+                    .gap_3()
+                    .child(
+                        text("Choose the plaintext format")
+                            .text_size(px(14.0))
+                            .text_color(move || theme().muted_foreground),
+                    )
+                    .child(
+                        view()
+                            .flex_row()
+                            .gap_2()
+                            .child(button("CSV", false, false, Rc::clone(&controls.pick_csv)))
+                            .child(button("JSON", false, false, Rc::clone(&controls.pick_json))),
+                    )
+                    .child(view().items_center().child(button(
+                        "Cancel",
+                        false,
+                        false,
+                        Rc::clone(&controls.cancel),
+                    )))
+            }
+        }))
+        .child(when(move || stage.get() == "plain-risk", {
+            let controls = controls.clone();
+            move || {
+                view()
+                    .gap_3()
+                    .bg(move || theme().card)
+                    .rounded(px(14.0))
+                    .border(px(1.0))
+                    .border_color(move || theme().destructive)
+                    .px_4()
+                    .py_3()
+                    .child(
+                        text("Plaintext export is risky")
+                            .text_size(px(16.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(move || theme().destructive),
+                    )
+                    .child(
+                        text(
+                            "Anyone who gets this file can read every password in it. \
+                             Delete the file after importing it into the other manager.",
+                        )
+                        .text_size(px(14.0))
+                        .text_color(move || theme().muted_foreground),
+                    )
+                    .child(error_banner(error))
+                    .child(button(
+                        "Export plaintext",
+                        true,
+                        true,
+                        Rc::clone(&controls.plain_confirm),
+                    ))
+                    .child(view().items_center().child(button(
+                        "Cancel",
+                        false,
+                        false,
+                        Rc::clone(&controls.cancel),
+                    )))
+            }
+        }))
+        .child(when(move || stage.get() == "import-password", {
+            let controls = controls.clone();
+            let touch = Rc::clone(&touch);
+            move || {
+                view()
+                    .gap_3()
+                    .child(
+                        text("Enter the master password of the backup")
+                            .text_size(px(14.0))
+                            .text_color(move || theme().muted_foreground),
+                    )
+                    .child(field(
+                        "backup-password",
+                        "Backup's master password",
+                        password,
+                        true,
+                        Rc::clone(&controls.password_submit),
+                        Rc::clone(&touch),
+                    ))
+                    .child(error_banner(error))
+                    .child(button(
+                        "Continue",
+                        true,
+                        true,
+                        Rc::clone(&controls.password_submit),
+                    ))
+                    .child(view().items_center().child(button(
+                        "Cancel",
+                        false,
+                        false,
+                        Rc::clone(&controls.cancel),
+                    )))
+            }
+        }))
+        .child(when(move || stage.get() == "import-choose", {
+            let controls = controls.clone();
+            move || {
+                view()
+                    .gap_3()
+                    .child(
+                        text(
+                            "Merge keeps this vault and adds the backup's entries \
+                             (the newest change wins). Replace overwrites this vault \
+                             with the backup.",
+                        )
+                        .text_size(px(14.0))
+                        .text_color(move || theme().muted_foreground),
+                    )
+                    .child(error_banner(error))
+                    .child(button(
+                        "Merge into this vault",
+                        true,
+                        true,
+                        Rc::clone(&controls.merge),
+                    ))
+                    .child(button(
+                        "Replace this vault",
+                        false,
+                        true,
+                        Rc::clone(&controls.replace_open),
+                    ))
+                    .child(view().items_center().child(button(
+                        "Cancel",
+                        false,
+                        false,
+                        Rc::clone(&controls.cancel),
+                    )))
+            }
+        }))
+        .child(when(move || stage.get() == "import-replace", {
+            let controls = controls.clone();
+            move || {
+                view()
+                    .gap_3()
+                    .bg(move || theme().card)
+                    .rounded(px(14.0))
+                    .border(px(1.0))
+                    .border_color(move || theme().destructive)
+                    .px_4()
+                    .py_3()
+                    .child(
+                        text("Replace this vault?")
+                            .text_size(px(16.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(move || theme().destructive),
+                    )
+                    .child(
+                        text(
+                            "This deletes the current vault on this device and clears \
+                             its sync pairing. Unlock afterwards with the backup's \
+                             master password.",
+                        )
+                        .text_size(px(14.0))
+                        .text_color(move || theme().muted_foreground),
+                    )
+                    .child(error_banner(error))
+                    .child(button(
+                        "Replace vault",
+                        true,
+                        true,
+                        Rc::clone(&controls.replace_confirm),
+                    ))
+                    .child(view().items_center().child(button(
+                        "Cancel",
+                        false,
+                        false,
+                        Rc::clone(&controls.cancel),
+                    )))
+            }
+        }))
+}
+
+/// Write the export bytes to the user-chosen destination. Android has no
+/// save dialog (NSH 0.9.0): the bytes land in a private 0600 cache file and
+/// the Kotlin host copies them through SAF (`pandex://host/export-file`),
+/// reporting back `export-result`; the temp file is zeroized and removed on
+/// the result or on lock. Desktops write straight to the picked path.
+fn save_export(
+    bytes: Zeroizing<Vec<u8>>,
+    filename: String,
+    extension: &'static str,
+    result: Signal<String>,
+    error: Signal<String>,
+    pending: Signal<Option<(PathBuf, usize)>>,
+) {
+    if os() == Os::Android {
+        let mut old = pending.get();
+        cleanup_export(&mut old);
+        pending.set(None);
+        // Headless tests have no app cache directory; the temp dir stands in.
+        let dir = cache_dir().unwrap_or_else(std::env::temp_dir);
+        if std::fs::create_dir_all(&dir).is_err() {
+            error.set("Could not write the backup file.".to_owned());
+            return;
+        }
+        let path = dir.join(format!(
+            "pandex-export-{}.tmp",
+            nsh_core::time::unix_ms() as u64
+        ));
+        if write_private(&path, &bytes).is_err() {
+            error.set("Could not write the backup file.".to_owned());
+            return;
+        }
+        pending.set(Some((path.clone(), bytes.len())));
+        drop(open_url(format!(
+            "pandex://host/export-file?path={}&name={}",
+            path.display(),
+            filename
+        )));
+    } else {
+        spawn(async move {
+            let dialog = SaveDialog::new()
+                .file_name(filename)
+                .filter(FileFilter::new("Pandex backup", [extension]))
+                .button_label("Export");
+            match pick_save_path(dialog).await {
+                Ok(Some(path)) => match std::fs::write(&path, &bytes) {
+                    Ok(()) => {
+                        error.set(String::new());
+                        result.set("Backup saved.".to_owned());
+                    }
+                    Err(_) => error.set("Could not write the backup file.".to_owned()),
+                },
+                Ok(None) => {} // cancelled
+                Err(_) => error.set("Could not open the save dialog.".to_owned()),
+            }
+        });
+    }
+}
+
+/// Create the export temp file owner-only (0600) before any bytes land.
+fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?
+    };
+    #[cfg(not(unix))]
+    let mut file = std::fs::File::create(path)?;
+    file.write_all(bytes)
+}
+
+/// Zeroize and remove a pending export temp file (the host result arrived,
+/// the core locked, or a new export supersedes it).
+fn cleanup_export(pending: &mut Option<(PathBuf, usize)>) {
+    if let Some((path, len)) = pending.take() {
+        let _ = std::fs::write(&path, vec![0u8; len]);
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
 /// Apply the Proton theme from `nsh.json` at runtime so every entry point —
 /// the packaged Android/Windows runners, the headless test runner and the
 /// hand-written desktop dev runner — renders the same palette, regardless of
@@ -2079,4 +2685,46 @@ fn hex_decode(s: &str) -> Option<Vec<u8>> {
         .step_by(2)
         .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cleanup_export, write_private};
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!("pandex-backup-{tag}-{nanos}"))
+    }
+
+    #[test]
+    fn export_temp_file_is_private_and_cleanup_removes_it() {
+        let dir = temp_dir("cleanup");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("export.tmp");
+        write_private(&path, b"secret bytes").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let mut pending = Some((path.clone(), b"secret bytes".len()));
+        cleanup_export(&mut pending);
+        assert!(pending.is_none());
+        assert!(!path.exists(), "the export temp file must be removed");
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cleanup_of_a_missing_temp_file_is_a_noop() {
+        let dir = temp_dir("missing");
+        let mut pending = Some((dir.join("gone.tmp"), 4));
+        cleanup_export(&mut pending);
+        assert!(pending.is_none());
+    }
 }
