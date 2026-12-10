@@ -2,9 +2,9 @@
 // headless runner it builds with the crate, and `open(".")` starts the root
 // (`nsh.json` "root"). Headless runs have no data directory, so the app uses
 // an in-memory store and every `open(".")` starts at first run.
-import { expect, open, test } from "nsh/test";
+import { type App, expect, open, test } from "nsh/test";
 
-async function createVault(app, pw = "correct horse") {
+async function createVault(app: App, pw = "correct horse") {
   await app.type("id:create-password", pw);
   await app.type("id:create-confirm", pw);
   await app.press("Create vault");
@@ -82,11 +82,11 @@ test("idle timeout auto-locks and wipes the open form", async () => {
   await app.type("id:entry-password", "s3cret");
 
   // 4 idle minutes: under the 5-minute default, still unlocked.
-  await app.clock.fastForward(240_000);
+  await app.clock!.fastForward(240_000);
   expect(app.texts()).toContain("Add entry");
 
   // Crossing the boundary auto-locks: the form and its plaintext are gone.
-  await app.clock.fastForward(61_000);
+  await app.clock!.fastForward(61_000);
   expect(app.texts()).toContain("Unlock your vault");
   expect(app.texts()).not.toContain("Add entry");
   expect(app.value("id:master-password")).toBe("");
@@ -101,15 +101,15 @@ test("idle timeout auto-locks and wipes the open form", async () => {
 test("activity resets the idle timer", async () => {
   const app = await open(".", { clock: {} });
   await createVault(app);
-  await app.clock.fastForward(240_000);
+  await app.clock!.fastForward(240_000);
 
   // Opening the form counts as activity: the timer restarts here.
   await app.press("Add");
-  await app.clock.fastForward(240_000);
+  await app.clock!.fastForward(240_000);
   expect(app.texts()).toContain("Add entry");
 
   // 301s after the last activity: locked.
-  await app.clock.fastForward(61_000);
+  await app.clock!.fastForward(61_000);
   expect(app.texts()).toContain("Unlock your vault");
 });
 
@@ -152,7 +152,7 @@ test("biometric unlock roundtrip through the host channel", async () => {
     .openedUrls()
     .find((u) => u.startsWith("pandex://host/biometric/enable?vek="));
   expect(enable).toBeTruthy();
-  const vek = enable.split("vek=")[1];
+  const vek = enable!.split("vek=")[1];
   expect(vek.length).toBe(64);
 
   await app.openWithUrl("pandex://app/biometric/enabled?token=t0k");
@@ -314,7 +314,7 @@ test("enable sync shows the pairing material and copy action", async () => {
   const pairing = app.texts().find((t) => t.includes("http://127.0.0.1:9\n"));
   expect(pairing).toBeTruthy();
   expect(
-    /http:\/\/127\.0\.0\.1:9\n[0-9a-f]{32}\n[0-9a-f]{64}/.test(pairing),
+    /http:\/\/127\.0\.0\.1:9\n[0-9a-f]{32}\n[0-9a-f]{64}/.test(pairing!),
   ).toBe(true);
   expect(app.texts()).toContain("Copy pairing");
   expect(app.texts()).toContain("Sync now");
@@ -341,7 +341,7 @@ test("lock wipes the pairing material but keeps the configuration", async () => 
   await app.type("id:sync-url", "http://127.0.0.1:9");
   await app.press("Enable sync");
   const pairing = app.texts().find((t) => t.includes("http://127.0.0.1:9\n"));
-  const token = pairing.split("\n")[2];
+  const token = pairing!.split("\n")[2];
   await app.press("Lock");
   await app.type("id:master-password", "correct horse");
   await app.press("Unlock");

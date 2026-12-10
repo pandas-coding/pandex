@@ -106,7 +106,7 @@ core 不为安全决策读系统时钟（条目元数据时间戳除外），hea
   空闲计时照常。
 - 自动锁定复用 `lock()` 的清零路径（VEK + 全部解密条目 zeroize）。
 
-平台事件来源（NSH 0.6.1 的能力，薄壳只读 `lifecycle()`，无需宿主改代码）：
+平台事件来源（NSH 0.9.0 的能力，薄壳只读 `lifecycle()`，无需宿主改代码）：
 
 - **Android**：NshView 内部注册 `ActivityLifecycleCallbacks`，`onStop` →
   Background、`onPause` → Inactive、`onResume` → Active。退后台（Home/切换应用）
@@ -150,7 +150,8 @@ core 不为安全决策读系统时钟（条目元数据时间戳除外），hea
 - 能力查询：`Snapshot.platform_unlock_available` 由宿主报告注入
   （设备能力 ∧ 已启用 ∧ 未重启锁定），core 不做硬件探测。
 
-宿主通道（NSH 0.6.1 公开 API；纯 Rust 组件无 `host.call/on`，那是 JS 面）：
+宿主通道（NSH 公开 API；0.6.1 时纯 Rust 组件无 `host.call/on`，0.7 起 Rust 面
+已有 `host_call/host_post/on_host_event`，迁移属独立重构，现保留 URL 通道）：
 
 - app→宿主：`open_url("pandex://host/…")`，宿主 `OpenUrlHandler` 拦截；
   宿主→app：`NshView.openUrl("pandex://app/…")` → `next_url_scheme_open()`。
@@ -171,8 +172,8 @@ core 不为安全决策读系统时钟（条目元数据时间戳除外），hea
 生物识别只是解锁便捷路径，主密码仍是最终恢复手段。core 接口与 Android 完全
 复用（`export_vek` / `unlock_with_platform_key` / 能力快照），零 core 改动。
 
-**同进程宿主**：NSH 0.6.1 Windows 后端无 URL 拦截钩子（`open_url` 直接
-`ShellExecuteW`），Android 式 `pandex://host/…` 通道不可用。Windows 宿主功能
+**同进程宿主**：NSH Windows 后端无 URL 拦截钩子（0.9.0 源码复核仍是
+`open_url` 直接 `ShellExecuteW`），Android 式 `pandex://host/…` 通道不可用。Windows 宿主功能
 做成 app crate 内 `src/biometric.rs`（`#[cfg(windows)]`），薄壳直调，信任边界
 不变（同进程，无外部注入面，无需 token）。
 

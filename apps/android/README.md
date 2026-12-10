@@ -2,8 +2,8 @@
 
 门槛 2/3 的最小 Gradle 宿主（见 [../../docs/m0-spike.md](../../docs/m0-spike.md)）：
 `MainActivity` 设 `FLAG_SECURE` 后以 `NshView` 承载 Rust 应用；debug APK 同时包含
-门槛 3 的 Kotlin Autofill 服务与测试登录页。NSH 0.6.1 无 FLAG_SECURE API 且 `AppActivity`
-为 final，故宿主自建（architecture.md 规划的 `apps/android/` 形态）。
+门槛 3 的 Kotlin Autofill 服务与测试登录页。NSH（0.9.0 仍）无 FLAG_SECURE API 且
+`AppActivity` 为 final，故宿主自建（architecture.md 规划的 `apps/android/` 形态）。
 
 ## 模块
 
@@ -18,10 +18,10 @@
   P9 起承载 UniFFI Kotlin 绑定与 `libpandex_ffi.so`（见下节）。
   信任边界定稿见 [../../docs/threat-model.md](../../docs/threat-model.md)「Android Autofill」。
 
-## Provenance（版本锁定 0.6.1，升级单独评审）
+## Provenance（版本锁定 0.9.0，升级单独评审）
 
 - `nsh/src/main/java/{com,org}`： vendored 自
-  `nsh-platform-android-0.6.1` crate 的 `java/`（Apache-2.0，Longbridge）。
+  `nsh-platform-android-0.9.0` crate 的 `java/`（Apache-2.0，Longbridge）。
   NSH 官方 runtime dex 即由这些源码编译（javac + d8，无 Gradle）；dev/release
   差异在 native 侧（release `libnsh.so` 不含 dev support），Java 源码两变体通用。
 - `app/src/main/jniLibs/arm64-v8a/libnsh.so` 与 `app/src/main/assets/nsh/`：
@@ -101,8 +101,9 @@ Activity 自身的 `FLAG_SECURE` 不继承到 NSH 弹窗/PopupWindow 的独立�
 `BiometricUnlock.kt`（`:app`）是生物识别的宿主半区：core 持有 VEK 与全部安全
 决策，宿主只负责 Keystore 包裹与 `BiometricPrompt`。
 
-- **通道**：纯 Rust 薄壳没有 `host.call/on`（NSH 0.6.1 仅 JS 面），走公开 URL
-  通道——app `open_url("pandex://host/…")` 由 `MainActivity` 的
+- **通道**：公开 URL 通道（0.6.1 时纯 Rust 薄壳无 `host.call/on`；0.7 起 Rust
+  面已有 `host_call/host_post/on_host_event`，迁移属独立重构，现保留 URL 通道）
+  ——app `open_url("pandex://host/…")` 由 `MainActivity` 的
   `setOpenUrlHandler` 拦截；回复经 `NshView.openUrl("pandex://app/…?token=…")`
   回到 app 的 `next_url_scheme_open()`。token 每进程随机，防外部注入；
   不注册 `pandex` intent-filter。

@@ -77,9 +77,9 @@ final class Native {
     static final int OPEN_URL = 65;
     static final int CARET_MOVE = 66;
     static final int PASTE = 67;
-    static final int SCREEN_COLOR = 68;
-    static final int FILE_REQUEST = 69;
-    static final int SPEECH = 70;
+    static final int CLIPBOARD_WRITE = 68;
+    static final int SCREEN_COLOR = 69;
+    static final int FILE_REQUEST = 70;
     static final int DOWNLOAD = 71;
     static final int NOTIFICATION = 72;
     static final int URL_SCHEME = 73;
@@ -99,9 +99,14 @@ final class Native {
     static final int DOWNLOAD_OFFER = 87;
     static final int DOWNLOAD_PROGRESS = 88;
     static final int DOWNLOAD_END = 89;
-    static final int SHARE = 90;
-    static final int DETENT_CHANGE = 91;
-    static final int AUTH_SESSION = 92;
+    static final int DETENT_CHANGE = 90;
+    static final int FOCUS_IN = 91;
+    static final int FOCUS_OUT = 92;
+    static final int TEXT_DROP = 93;
+    static final int OPEN_APP_SETTINGS = 94;
+    static final int BACK_PROGRESS = 95;
+    static final int FLOATING_CURSOR = 96;
+    static final int READY = 97;
 
     /**
      * Draws the SVG {@code bytes} for a view {@code maxPx} pixels on its longer side, with its shorter side that long
@@ -113,12 +118,35 @@ final class Native {
     static native byte[] svg(byte[] bytes, int maxPx, float density, int[] size, float[] intrinsic);
 
     /**
+     * Fits each SVG in a square of {@code size} physical pixels. Each entry is premultiplied RGBA,
+     * with its width and height in {@code dimensions}, or null if that SVG cannot be drawn.
+     */
+    static native byte[][] svgIcons(String[] documents, int size, int[] dimensions);
+
+    static native Images.Image cachedImage(String key);
+    static native long holdImage(String key, Images.Image image, int bytes);
+    static native void releaseImage(long lease);
+
+    /** Drops the decoded images and drawings of the process that no element shows (memory pressure). UI thread. */
+    static native void trimCaches();
+
+    /**
      * A host whose apps keep their data in {@code dataDir} and the images they download in {@code cacheDir} (null:
      * not on disk), each in a directory named by its id.
      */
     static native long create(NshView view, float density, boolean trace, String dataDir, String cacheDir);
 
     static native void destroy(long handle);
+
+    /**
+     * A handle of its own to the surface of {@code handle} (0 for 0), for work off the UI thread that may outlive
+     * {@link NshView#destroy}: the work passes it where it would pass the view's handle, and gives it back with
+     * {@link #release} after its last use, never with {@link #destroy}. Taken on the UI thread, where destroy runs.
+     */
+    static native long retain(long handle);
+
+    /** Gives back a handle from {@link #retain} (0: none), once, after its last use. Any thread. */
+    static native void release(long handle);
 
     /** What loaded apps are granted at most (capabilities JSON; null: no ceiling); false if invalid. */
     static native boolean setGranted(long handle, String capabilities);
@@ -128,6 +156,9 @@ final class Native {
 
     /** No VM limits for the apps loaded next: they run on their own. */
     static native void setStandaloneLimits(long handle);
+
+    /** Whether scroll views make their content's native views only near their viewport (default: true). */
+    static native void setContentCulling(long handle, boolean enabled);
 
     /** The directory the storage of the apps loaded next is kept in (null: each app's own in the data directory). */
     static native void setStorage(long handle, String dir);
@@ -162,8 +193,12 @@ final class Native {
     /** Registers a font file; returns an error, or null. */
     static native String registerFont(long handle, byte[] data);
 
-    /** Whether the running app's web views may navigate to {@code url}. */
-    static native boolean allowsWebview(long handle, String url);
+    /**
+     * Whether a web view of the running app may navigate to {@code url}, with
+     * its {@code allowOrigin} {@code origin} and its {@code allowNavigation}
+     * {@code hosts}, one pattern per line (null: none).
+     */
+    static native boolean allowsWebview(long handle, String url, String origin, String hosts);
 
     /**
      * Whether the running app's web pages may capture {@code kind}
@@ -213,17 +248,40 @@ final class Native {
     static native void packageFree(long pkg);
 
     /**
-     * The images or files picked for pick {@code id} (none: cancelled); {@code sizes} holds each one's width and height
-     * in pixels; a file not read (larger than the pick reads) has {@code null} data and its size in bytes in
-     * {@code lengths}.
+     * The images picked for pick {@code id} (none: cancelled), prepared as the pick asked ({@code maxDimension} 0:
+     * any; {@code quality} negative: none; {@code current}: their own format) before they go to the engine.
      */
-    static native void picked(long handle, int id, String[] names, String[] types, byte[][] data, int[] sizes, long[] lengths);
+    static native void picked(long handle, int id, String[] names, String[] types, byte[][] data, int maxDimension,
+            float quality, boolean current);
+
+    /**
+     * The files picked for pick {@code id} (none: cancelled), opened ({@link Picker.Handles}): read here into native
+     * memory, at most {@code maxBytes} each; a larger one, or one memory cannot hold, answers with its name and size
+     * only. The descriptors stay open for the call, and the caller closes them.
+     */
+    static native void pickedFiles(long handle, int id, String[] names, String[] types, int[] fds, long[] offsets,
+            long[] lengths, int maxBytes);
 
     /** A native component emitted {@code name} with {@code json} data (null: none). */
     static native void componentEvent(long handle, int id, String name, String json);
 
     /** A native component's own size (dp). */
     static native void componentSize(long handle, int id, float width, float height);
+
+    /** Names of native components registered by the app's Rust crate, or null. */
+    static native String[] componentNames(long handle);
+
+    /** Notes that host code registered a Java component overriding {@code name}. */
+    static native void componentJavaRegistered(long handle, String name);
+
+    /** Creates the native view of a Rust crate component on the UI thread. */
+    static native android.view.View componentCreate(long handle, int id, android.content.Context context, String name);
+
+    /** Runs the next queued typed prop, slot, command, or reset step for a Rust component. */
+    static native void componentStep(long handle, long seq, int id);
+
+    /** Destroys a Rust component instance when its element or app stops. */
+    static native void componentDestroy(long handle, int id);
 
     /** The launch parameters (a JSON object; null: none) of the apps loaded next; false if it is not one. */
     static native boolean setHostParams(long handle, String json);
@@ -270,7 +328,8 @@ final class Native {
      * {@code unicode}: what it types without modifiers ({@code KeyEvent.getUnicodeChar(0)});
      * {@code text}: the printable character it reports with the modifiers held (the raw
      * {@code key}); {@code scanCode}: the kernel's evdev scan code ({@code KeyEvent.getScanCode()},
-     * 0 when Android supplied none: the raw {@code code} is then empty); {@code repeat}: an
+     * 0 when Android supplied none: the raw {@code code} is then empty); {@code time}: when it
+     * happened ({@code KeyEvent.getEventTime()}, uptime ms as touches'); {@code repeat}: an
      * auto-repeat; {@code editing}: a text input or hosted view has the focus; {@code focusedId}:
      * the focused node ({@code ROOT_ID} when {@code NshView} holds the focus, a modal's id in its
      * dialog, `0` for a native child that owns its keys); {@code windowId}: that window's root node
@@ -279,17 +338,19 @@ final class Native {
      * view or an ancestor hears raw keys. No capture rule or listener builds no raw event.
      */
     static native boolean keyDown(long handle, int keyCode, int unicode, int text, int meta, int scanCode,
-            boolean repeat, boolean editing, int focusedId, int windowId, boolean control,
+            long time, boolean repeat, boolean editing, int focusedId, int windowId, boolean control,
             boolean defaultPrevented, boolean raw);
 
     /**
      * A hardware key went up: whether its release is consumed (the app's shortcuts held it, or a
-     * mounted rule captures it now). The raw {@code KeyUp} goes to {@code focusedId} when the
-     * current listeners/raw policy accept it ({@code 0}: a native child has the keys); a
-     * shortcut's release is still observed where the focus listens now.
+     * mounted rule captures a non-cancelled release now). The raw {@code KeyUp} goes to
+     * {@code focusedId} when the current listeners/raw policy accept it ({@code 0}: a native child
+     * has the keys); a shortcut's release or a cancelled release ({@code cancelled}: Android's
+     * {@code FLAG_CANCELED} or {@code onBackCancelled}) is still observed where the focus listens
+     * now. {@code time}: when it happened, as {@link #keyDown}'s.
      */
     static native boolean keyUp(long handle, int keyCode, int unicode, int text, int meta, int scanCode,
-            int focusedId, boolean defaultPrevented, boolean raw);
+            long time, int focusedId, boolean defaultPrevented, boolean cancelled, boolean raw);
 
     /**
      * A key with Control came as a shortcut first: whether the app's shortcuts take it. No raw
@@ -297,9 +358,6 @@ final class Native {
      */
     static native boolean keyShortcut(long handle, int keyCode, int unicode, int meta, int windowId,
             boolean control, boolean repeat, boolean editing);
-
-    /** A key's release was cancelled: forget it without a {@code KeyUp}; whether its press was taken. */
-    static native boolean keyCancel(long handle, int keyCode);
 
     /** The window lost the focus or the app went away: no held key has a release any more. */
     static native void keyReset(long handle);
@@ -311,10 +369,10 @@ final class Native {
      * Mouse event {@code kind} ({@code onMouseEnter}, {@code onMouseMove}, {@code onMouseLeave}) of
      * view {@code id}: the pointer at ({@code x}, {@code y}) in it and at ({@code pageX},
      * {@code pageY}) in its root view (dp), with no button down; {@code modifiers}: 1 Ctrl, 2 Alt,
-     * 4 Shift, 8 Meta.
+     * 4 Shift, 8 Meta; {@code pointer}: what hovers (0 touch, 1 pen, 2 mouse, as {@link #touch}'s).
      */
     static native void mouse(long handle, int id, int kind, float x, float y, float pageX, float pageY,
-            int modifiers);
+            int modifiers, int pointer);
 
     /**
      * Press event {@code kind} ({@code onPress}, {@code onLongPress}, {@code onPressDown},
@@ -331,8 +389,20 @@ final class Native {
      */
     static native void eventMap(long handle, int id, int kind, String[] keys, Object[] values);
 
-    /** `onPaste`: the pasted text, the images' encoded bytes and local files' {@code file:} URLs. */
-    static native void paste(long handle, int id, String text, byte[][] images, String[] uris);
+    /**
+     * `onPaste`: the pasted text, the images opened ({@link Picker.Handles}: read here into native memory, at most
+     * {@code maxBytes} each; a larger one, or one memory cannot hold, reaches `tooLarge` with its name, type and
+     * size) and local files' {@code file:} URLs. The descriptors stay open for the call, and the caller closes them.
+     */
+    static native void paste(long handle, int id, String text, String[] names, String[] types, int[] fds,
+                             long[] offsets, long[] lengths, int maxBytes, String[] uris);
+
+    /**
+     * A file drag for node {@code id}: {@link #FILE_DRAG_ENTER} with the files offered (none yet on Android, which
+     * opens a drag's data only at the drop) or {@link #FILE_DROP} with the dropped files' app-owned copies, as
+     * {@code file:} URLs; a drop's point ({@code x}, {@code y}) in the surface's points.
+     */
+    static native void fileDrop(long handle, int id, int kind, String[] uris, float x, float y);
 
     /**
      * {@link #CANVAS_IMAGE} on the root: the answer to `OffscreenCanvas` render {@code request}, the encoded image
@@ -349,8 +419,20 @@ final class Native {
     /** Runs the functions the app asked to run on the UI thread. */
     static native void runMainThreadTasks(long handle);
 
+    /**
+     * Calls {@link NshView#keyboardSettled} once the engine handled the keyboard height sent before and the batches
+     * the app answered with are posted.
+     */
+    static native void settleKeyboard(long handle);
+
     /** Shader view {@code id} is {@code width} × {@code height} px; whether frames should come. */
     static native boolean shaderSize(long handle, int id, int width, int height);
+
+    /**
+     * Shader view `id`'s frames go to `surface` (a `TextureView`'s), with no
+     * read-back, or are read back again (null). Whether libnsh presents to it.
+     */
+    static native boolean shaderWindow(long handle, int id, android.view.Surface surface);
 
     /**
      * Shader view {@code id}'s picture of {@code input} (0 content, 1 backdrop,
@@ -420,16 +502,20 @@ final class Native {
      * Touches for the JS responder system. phase: 0 start, 1 move, 2 end,
      * 3 cancel. Per finger: id, target node, path length (in {@code paths},
      * innermost first), pageX, pageY, locationX, locationY (dp), pressure,
-     * tiltX, tiltY (degrees) and kind (0 touch, 1 pen, 2 mouse) (8 floats
-     * in {@code coords}) and whether it changed. {@code time}: ms.
+     * tiltX, tiltY (degrees), kind (0 touch, 1 pen, 2 mouse), eraser and
+     * barrel (1 or 0: a pen's eraser end, its primary button held) (10
+     * floats in {@code coords}) and whether it changed. {@code samples}: the
+     * samples a move merged before its own, oldest first, 7 doubles each:
+     * the finger's index, pageX, pageY (dp), pressure, tiltX, tiltY and
+     * time. {@code time} and the samples' times: uptime ms.
      */
     static native void touch(long handle, int phase, int[] ids, int[] targets, int[] pathLengths, int[] paths,
-            float[] coords, boolean[] changed, long time, int activated);
+            float[] coords, double[] samples, boolean[] changed, long time, int activated);
 
     static native boolean hasPan(long handle, int id);
 
-    /** state: 0 began, 1 moved, 2 ended, 3 cancelled. */
-    static native float[] pan(long handle, int id, int state, float tx, float ty, float vx, float vy);
+    /** state: 0 began, 1 moved, 2 ended, 3 cancelled; (ox, oy): where the finger went down in the root (dp). */
+    static native float[] pan(long handle, int id, int state, float tx, float ty, float vx, float vy, float ox, float oy);
 
     /** A pinch (scale) or two-finger rotation (degrees); state as for pan. */
     static native float[] transformGesture(long handle, int id, boolean rotation, int state, float amount, float velocity);

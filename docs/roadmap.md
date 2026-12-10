@@ -9,7 +9,7 @@
 - 全部安全逻辑（加解密、密钥、锁定、超时、清零）在 `pandex-core`；NSH app 只做快照渲染与事件转发。
 - core 公共 API 按 FFI 可描述粒度设计：plain struct、owned 数据、无生命周期泄漏。
 - 进程边界即信任边界：autofill / 浏览器扩展只拿按域名过滤、可撤销的条目快照，永不交出主密钥。
-- NSH 锁定 0.6.1；NSH 应用保留仓库根目录；不重排 M0 门槛 4。
+- NSH 锁定 0.9.0（2026-12-09 自 0.6.1 升级，评审见维护事项）；NSH 应用保留仓库根目录；不重排 M0 门槛 4。
 - 每阶段结束跑构建链回归（步骤见 [m1.md](m1.md) 第 4 阶段与 [apps/android/README.md](../apps/android/README.md)），结论回写本文档对应小节。
 
 ## 候选任务 → 阶段映射
@@ -684,7 +684,36 @@ gradle assembleDebug/assembleRelease/autofill lint ✓ → APK 结构 2/2 ✓。
 - [x] P11 浏览器扩展 + Native Messaging（代码/自动化/构建链/Chrome+Firefox 手测 ✓ 2026-12-06）
 - [x] P12 同步（代码/自动化/构建链/双 Android 端到端手测 ✓ 2026-12-09，M5 达成）
 
-维护事项（可随任意阶段顺带）：CI actions 升级消除 Node.js 20 弃用警告；
-release 签名 keystore（P10 前必须）；NSH 升级评审（保持 0.6.1 锁定，除非单独评审）。
-已处理：Windows CI 的 NSH CLI 安装钉到 `v0.6.1`（`$env:NSH_VERSION`）——install.ps1
-默认装 latest，0.7.1 发布后会拒绝 0.6.1 依赖导致 windows-package 失败（P6 期间发现）。
+维护事项（可随任意阶段顺带）：release 签名 keystore（P10 前必须）。
+已处理：NSH 0.6.1 → 0.9.0 升级（2026-12-10，评审通过后用户批准实施）。
+评审结论（对照 0.9.0 源码逐项实测）：Windows open_url 拦截钩子仍缺失、
+Android FLAG_SECURE 仍无——两个 workaround 保留；`set_clipboard` 改名
+`set_clipboard_text`；when/AutoFill/Theme/set_tokens/Lifecycle/
+next_url_scheme_open 全保留；0.7 新增 Rust host_call/host_post/on_host_event
+可替代 URL 通道，属独立重构不在本次范围。实施改动：
+- **window model v2（0.7 breaking，实测确认）**：桌面宿主窗口永不自动显示，
+  App 根改为 `element::desktop::window().id("main").content(body)`（仅桌面三
+  平台 cfg；Android/移动保持纯根）；UI 树包进 Fn 闭包，中间层补齐 sync_*/pw_*
+  八个 Rc 克隆（否则 E0525）。
+- Android `:nsh` java/ 自 nsh-platform-android-0.9.0 重 vendored（65→90 文件；
+  Switch/DateTimePicker/Share/AuthSession 移出至 nshm，Pandex 未使用）；
+  NshView 构造/openUrl/ActivityLifecycleCallbacks 兼容，宿主零改动。
+- 根 tsconfig 加 exclude（extensions 等）——0.9 `nsh check` 全仓 type-check
+  会误吞浏览器扩展源码；App.test.tsx 适配 0.9 测试类型（App 显式类型、
+  clock!/find! 非空）。
+- CI 钉扎 `NSH_VERSION=v0.9.0`；本地 mise CLI 同步 0.9.0。
+验证（2026-12-10 本地全绿）：fmt/clippy -D warnings/test --workspace
+（app 16 / core 116 / ffi 8 / protocol 6 / sync-server 12）；nsh check ✓ +
+nsh test 40/40；Linux 桌面窗口目视确认；nsh package android arm64 +
+ffi .so 重建 + assembleDebug + lintDebug（0 error）；真机 BVL-AN16 冒烟：
+首跑建库/增条目/锁定解锁往返/退后台立即锁/autofill 认证+填充/生物识别
+启用+解锁全过。CI 验证待推送。
+已处理：CI actions 升级消除 Node.js 20 弃用警告（2026-12-09，`27550c9`）——
+checkout v4→v7、cache v4→v6、upload-artifact v4→v7、setup-node v4→v7；
+breaking changes 逐项核对不影响本工作流（push/pull_request 触发、现有输入全兼容）。
+CI run [48333639772](https://github.com/pandas-coding/pandex/actions/runs/48333639772)
+三 job 全绿（check 1m58s / browser-extension 15s / windows-package 14m36s），
+**annotation 为 0**，弃用警告消除。
+已处理：Windows CI 的 NSH CLI 安装钉扎（`$env:NSH_VERSION`）——install.ps1
+默认装 latest，漂移版会拒绝项目锁定依赖导致 windows-package 失败（P6 期间发现，
+初钉 v0.6.1；2026-12-10 随升级改钉 v0.9.0）。

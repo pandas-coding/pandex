@@ -858,7 +858,7 @@ pub fn App() -> impl IntoElement {
     let sync_copy: Rc<dyn Fn()> = Rc::new(move || {
         let pairing = sync_pairing.get();
         if !pairing.is_empty() {
-            set_clipboard(pairing);
+            drop(set_clipboard_text(pairing));
         }
     });
     let sync_pair: Rc<dyn Fn()> = {
@@ -946,8 +946,9 @@ pub fn App() -> impl IntoElement {
         })
     };
 
-    let state_cond = Rc::clone(&state);
-    view()
+    let body = move || {
+        let state_cond = Rc::clone(&state);
+        view()
         .flex_1()
         .bg(move || theme().background)
         .text_color(move || theme().foreground)
@@ -973,6 +974,14 @@ pub fn App() -> impl IntoElement {
                         let browser_allow = Rc::clone(&browser_allow);
                         let browser_deny = Rc::clone(&browser_deny);
                         let browser_toggle = Rc::clone(&browser_toggle);
+                        let sync_enable = Rc::clone(&sync_enable);
+                        let sync_disable = Rc::clone(&sync_disable);
+                        let sync_now = Rc::clone(&sync_now);
+                        let sync_rotate = Rc::clone(&sync_rotate);
+                        let sync_copy = Rc::clone(&sync_copy);
+                        let pw_open = Rc::clone(&pw_open);
+                        let pw_cancel = Rc::clone(&pw_cancel);
+                        let pw_submit = Rc::clone(&pw_submit);
                         move || {
                             let state_unlock = Rc::clone(&state);
                             let unlock_screen = {
@@ -1474,6 +1483,16 @@ pub fn App() -> impl IntoElement {
                 ),
             ),
         )
+    };
+    // NSH 0.9 window model v2: the desktop host never shows itself, so the
+    // app declares its window. Off the desktops the plain root renders in
+    // the one surface (Android's embedded NshView).
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    return nsh_core::element::desktop::window()
+        .id("main")
+        .content(body);
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    body()
 }
 
 /// Caller-injected time for the core's auto-lock state machine: unix seconds

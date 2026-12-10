@@ -79,8 +79,19 @@ final class Mounter {
      * its message, its buttons and a destructive action, each light then dark ARGB (0: the system's).
      */
     final int[] dialogColors = new int[10];
+    /**
+     * The language the app's text shows in ({@code encode.rs} {@code Command::TextLocale}), which
+     * the state words services read ({@link A11y}) follow; null until the core names one (English
+     * state words).
+     */
+    java.util.Locale textLocale;
     /** The alerts shown and not answered yet, by dialog id: what {@link SystemUi#closeDialog} takes back. */
     final SparseArray<android.app.AlertDialog> dialogs = new SparseArray<>();
+    /**
+     * By dialog id, what takes each of {@link #dialogs} off the activity going for a configuration change, unanswered,
+     * and gives what shows it again in the next one ({@link #leaveWindows}).
+     */
+    final SparseArray<java.util.function.Supplier<Runnable>> dialogMoves = new SparseArray<>();
     /**
      * The status bar the app asked for last (style, hidden; -1: never), applied again when the app's or the system's
      * appearance changes.
@@ -120,6 +131,9 @@ final class Mounter {
         boolean shown = true, transparent, backVisible = true, gesture = true, preventBack;
         int tint, background, titleColor, animation, left = -1, right = -1, titleView = -1;
         float headerHeight;
+        /** `headerTitleAlign` "center". */
+        boolean centerTitle;
+        boolean hidesBottomBar;
     }
 
     /** Properties that animations can override, as last set by a style. */
@@ -181,12 +195,20 @@ final class Mounter {
     /** A portaled view's logical keyboard parent (`ViewProps::key_parent`); absent: ordinary. */
     private final android.util.SparseIntArray keyParents = new android.util.SparseIntArray();
     /**
+     * While the views move to the activity made again ({@link NshView#leaveActivity}): the focus they lose and take
+     * back on the way is no change for the app, and its listeners do not hear it.
+     */
+    boolean moving;
+    /**
      * A managed view took or lost the focus: the core styles it (`FOCUSED`),
      * and its `onFocus` / `onBlur` listeners hear it as an input's do.
      */
     private final View.OnFocusChangeListener focusChange = (view, focused) -> {
-        if (!(view instanceof Node)) return;
+        if (!(view instanceof Node) || moving) return;
         int id = ((Node) view).nodeId();
+        // The focus went somewhere (the user's Tab or tap, or the view a
+        // pending `focus()` waits for): that request is over.
+        if (focused) dropPendingFocus();
         // A programmatic focus only opts this focus session into touch
         // mode. Once it ends, default buttons must remain touch-neutral.
         if (!focused && !Focusable.touch(focusProps.get(id, -1))) {
@@ -235,17 +257,63 @@ final class Mounter {
     TextBox selectedText;
     /** The selectable view with a selection (one per surface, a text's or an area's). */
     SelectableView selectedArea;
+
+    /** Whether a text or a selectable view holds a selection (back ends it first). */
+    boolean hasSelection() {
+        return selectedText != null || selectedArea != null;
+    }
+
+    /** Ends the selection there is; false when there is none. */
+    private boolean endSelection() {
+        if (selectedArea != null) {
+            selectedArea.clear();
+            return true;
+        }
+        if (selectedText != null) {
+            selectedText.clearSelection();
+            return true;
+        }
+        return false;
+    }
     /** Selectable views (`ViewProps.selectable_view`), by view. */
     private final SparseArray<SelectableView> selectableViews = new SparseArray<>();
 
-    /** A finger went down at the screen point: a selection elsewhere ends. */
+    /**
+     * A finger went down off the selection's handles while something is selected: if it lifts without
+     * moving past the touch slop (a tap), the selection ends; a drag (a scroll) keeps it, as TextView's.
+     */
+    private boolean tapEndsSelection;
+    private float tapX, tapY;
+
+    /** A finger went down at the screen point: a tap away from the selection will end it ({@link #touchUp}). */
     void touchDown(float rawX, float rawY) {
-        if (selectedText != null && !selectedText.selectionContains(rawX, rawY)) selectedText.clearSelection();
-        if (selectedArea != null && !selectedArea.selectionContains(rawX, rawY)) selectedArea.clear();
+        tapEndsSelection = (selectedText != null && !selectedText.selectionContains(rawX, rawY))
+                || (selectedArea != null && !selectedArea.selectionContains(rawX, rawY));
+        tapX = rawX;
+        tapY = rawY;
     }
 
-    /** The outermost selectable view {@code text} is in (an area inside another is part of it), or null. */
-    SelectableView selectableViewOf(TextBox text) {
+    /** The finger moved: past the slop it is no tap, and the selection stays. */
+    void touchMoved(float rawX, float rawY, float slop) {
+        if (tapEndsSelection && Math.hypot(rawX - tapX, rawY - tapY) > slop) tapEndsSelection = false;
+    }
+
+    /** The gesture ended ({@code tap}: lifted, not cancelled): a tap ends the selection. */
+    void touchUp(boolean tap) {
+        if (!tapEndsSelection) return;
+        tapEndsSelection = false;
+        if (!tap) return;
+        if (selectedText != null) selectedText.clearSelection();
+        if (selectedArea != null) selectedArea.clear();
+    }
+
+    /** A long press made a new selection: the gesture that made it does not end it. */
+    void keepSelection() {
+        tapEndsSelection = false;
+    }
+
+    /** The outermost selectable view {@code text} is or is in (an area inside another is part of it), or null. */
+    SelectableView selectableViewOf(View text) {
         if (selectableViews.size() == 0) return null;
         SelectableView outer = null;
         for (Object v = text; v instanceof View; v = ((View) v).getParent()) {
@@ -260,10 +328,29 @@ final class Mounter {
     /** `hitSlop` of views that have one (px: top, right, bottom, left). */
     private final SparseArray<float[]> slops = new SparseArray<>();
     private final SparseArray<A11y> a11y = new SparseArray<>();
+    /**
+     * The view whose node an accessibility service last clicked through its delegate
+     * (TalkBack's double tap), and when (uptime ms): a checked or selected state it changes in a
+     * later batch is told as that click's (`A11y.changed`).
+     */
+    View accessibilityClicked;
+    long accessibilityClickedAt;
     /** Layout animation of the batch being applied: create, update, delete. */
     private Transition[] layoutAnimation;
     /** Views created by the batch being applied. */
     private final java.util.HashSet<Integer> created = new java.util.HashSet<>();
+    /**
+     * Images set on a box with no size yet. Their frame may still come later in the batch, so they load once it ends,
+     * at their natural size ({@link Images#UNSIZED}) if the box still has none: an app may size the box from
+     * `onLoad`'s natural size, as on the other platforms.
+     */
+    private final java.util.ArrayList<ImageBox> unsizedImages = new java.util.ArrayList<>();
+    /**
+     * The inputs whose value from JS the batch being applied dropped as stale:
+     * a selection JS set with it in the batch is stale too (its offsets are for
+     * the text JS had, not for what the user typed since).
+     */
+    private final java.util.HashSet<Integer> staleValues = new java.util.HashSet<>();
     /** Running frame / disappearance animations, by view. */
     private final SparseArray<Animator> layoutAnimators = new SparseArray<>();
     private InputBox focused;
@@ -287,6 +374,9 @@ final class Mounter {
     private final java.util.ArrayList<StackBox> stacks = new java.util.ArrayList<>();
     private final java.util.ArrayList<ModalHost> shownModals = new java.util.ArrayList<>();
 
+    /** Re-syncs the tab bars when stacks, screens, or their visibility changed in a batch. */
+    private boolean bottomBarDirty;
+
     /** The surface root (node 1). */
     final Box root;
 
@@ -295,24 +385,24 @@ final class Mounter {
         this.context = host.getContext();
         this.density = host.getResources().getDisplayMetrics().density;
         this.images = images;
-        components.put(TabBarComponent.NAME, c -> new TabBarComponent(context, c, this::night));
-        components.put(SwitchComponent.NAME, c -> new SwitchComponent(context, c, this::night));
-        components.put(DateTimePickerComponent.NAME, c -> new DateTimePickerComponent(context, c, this::night));
-        images.redirects = (base, location) -> Native.mediaRedirect(handle(), base, location);
-        images.inline = uri -> {
-            long handle = handle();
-            return handle == 0 ? null : Native.imageBytes(handle, uri);
-        };
+        components.put(TabBarComponent.NAME, c -> new TabBarComponent(context, c, this::night, images));
+        components.put(MenuButtonComponent.NAME, c -> new MenuButtonComponent(context, c, this::night));
+        components.put(ContextMenuComponent.NAME, c -> new ContextMenuComponent(context, c, this::night));
+        // The image threads never read the view's handle, which destroy frees on this thread: each download takes
+        // one of its own here and hands it to these.
+        images.retain = () -> Native.retain(handle());
+        images.redirects = (handle, base, location) ->
+                handle == 0 ? null : Native.mediaRedirect(handle, base, location);
+        images.inline = (handle, uri) -> handle == 0 ? null : Native.imageBytes(handle, uri);
         images.disk = new Images.DiskCache() {
             @Override
-            public Object lookup(String url) {
-                long handle = handle();
+            public Object lookup(long handle, String url) {
                 return handle == 0 ? null : Native.imageCacheLookup(handle, url);
             }
 
             @Override
-            public byte[] complete(String url, int status, String[] headers, byte[] body, String[] redirects) {
-                long handle = handle();
+            public byte[] complete(long handle, String url, int status, String[] headers, byte[] body,
+                    String[] redirects) {
                 return handle == 0 ? null : Native.imageCacheComplete(handle, url, status, headers, body, redirects);
             }
         };
@@ -320,14 +410,20 @@ final class Mounter {
         views.put(1, root);
     }
 
-    /** Whether the running app's web views may navigate to {@code url} (its capabilities). */
-    boolean allowsWebview(String url) {
-        return Native.allowsWebview(handle(), url);
+    /**
+     * Whether a web view whose {@code allowOrigin} is {@code origin} (null:
+     * none) may navigate to {@code url} (the app's capabilities). The origin
+     * is compared in Rust.
+     */
+    boolean allowsWebview(String url, String origin, String hosts) {
+        long handle = handle();
+        return handle != 0 && Native.allowsWebview(handle, url, origin, hosts);
     }
 
     /** Whether the running app's web pages may capture {@code kind} (its {@code webview.media}). */
     boolean allowsWebMedia(String kind) {
-        return Native.allowsWebMedia(handle(), kind);
+        long handle = handle();
+        return handle != 0 && Native.allowsWebMedia(handle, kind);
     }
 
     long handle() {
@@ -363,6 +459,7 @@ final class Mounter {
                 case INSERT: insert(b.getInt(), b.getInt(), b.getInt()); break;
                 case REMOVE: {
                     int id = b.getInt();
+                    noteKeyboardLeaving(views.get(id));
                     if (!removeHosted(id)) remove(id);
                     break;
                 }
@@ -394,8 +491,17 @@ final class Mounter {
                     // updating live allocates nothing for it.
                     boolean uniform = b.getInt() != 0;
                     int uniformColor = b.getInt();
+                    // What attachments copy as: offset, string object.
+                    int copies = b.getInt();
+                    int[] copyAt = copies == 0 ? TextLayouts.NO_COPIES : new int[copies];
+                    String[] copyTexts = copies == 0 ? TextLayouts.NO_COPY_TEXTS : new String[copies];
+                    for (int i = 0; i < copies; i++) {
+                        copyAt[i] = b.getInt();
+                        copyTexts[i] = (String) objects[b.getInt()];
+                    }
                     if (v instanceof TextBox) {
                         TextBox t = (TextBox) v;
+                        t.setCopyTexts(copyAt, copyTexts);
                         t.setSelectable(selectable == 1, selectable == 0, selectionColor);
                         t.setLayout((Layout) layout, x * density, y * density, w * density, h * density);
                         t.recolor(uniform, uniformColor, effects.get(t.id));
@@ -429,6 +535,9 @@ final class Mounter {
                     if (v instanceof ImageBox && presses && ((ImageBox) v).press == null) {
                         ((ImageBox) v).press = new Pressable(v, this, id);
                     }
+                    if (v instanceof InputBox && presses && ((InputBox) v).press == null) {
+                        ((InputBox) v).press = new Pressable(v, this, id, false, true);
+                    }
                     if (v instanceof TextBox || v instanceof ImageBox) {
                         v.setClickable(presses || (v instanceof TextBox && ((TextBox) v).hasLinks()));
                     }
@@ -443,7 +552,8 @@ final class Mounter {
                     float x = b.getFloat();
                     int yFlags = b.getInt();
                     float y = b.getFloat();
-                    image(id, uri >= 0 ? (String) objects[uri] : null, mode, placeholder, px(blur), fade < 0 ? -1 : Math.round(fade));
+                    int transientFlags = b.getInt();
+                    image(id, uri >= 0 ? (String) objects[uri] : null, mode, placeholder, px(blur), fade < 0 ? -1 : Math.round(fade), (transientFlags & 1) != 0, (transientFlags & 2) != 0);
                     View iv = views.get(id);
                     if (iv instanceof ImageBox) {
                         ImageBox image = (ImageBox) iv;
@@ -497,12 +607,6 @@ final class Mounter {
                         if (v instanceof ComponentBox && ((ComponentBox) v).component instanceof TabBarComponent) {
                             ((TabBarComponent) ((ComponentBox) v).component).appearanceChanged();
                         }
-                        if (v instanceof ComponentBox && ((ComponentBox) v).component instanceof SwitchComponent) {
-                            ((SwitchComponent) ((ComponentBox) v).component).appearanceChanged();
-                        }
-                        if (v instanceof ComponentBox && ((ComponentBox) v).component instanceof DateTimePickerComponent) {
-                            ((DateTimePickerComponent) ((ComponentBox) v).component).appearanceChanged();
-                        }
                         if (v instanceof StackBox.ScreenBox) ((StackBox.ScreenBox) v).appearanceChanged();
                     }
                     applySystemBars();
@@ -531,11 +635,13 @@ final class Mounter {
                     boolean bouncesZoom = b.getInt() != 0, pinch = b.getInt() != 0, center = b.getInt() != 0;
                     boolean ownIndicator = b.getInt() != 0;
                     float indicatorHeight = b.getFloat();
+                    float barTop = b.getFloat(), barRight = b.getFloat(), barBottom = b.getFloat(), barLeft = b.getFloat();
                     if (v instanceof ScrollBox) {
                         ((ScrollBox) v).setBehavior(paging, interval, offsets, alignment, deceleration, enabled, bounces,
                                 top, right, bottom, left, taps, oneStep);
                         ((ScrollBox) v).setZoom(zooms, minZoom, maxZoom, bouncesZoom, pinch, center);
                         ((ScrollBox) v).setRefresh(ownIndicator, indicatorHeight);
+                        ((ScrollBox) v).setBarInset(barTop, barRight, barBottom, barLeft);
                     }
                     break;
                 }
@@ -561,11 +667,17 @@ final class Mounter {
                     int id = b.getInt();
                     // Bindings changed: back to the static values; the animator
                     // then writes what is still bound.
+                    looks.remove(id);
+                    held.remove(id);
                     View v = views.get(id);
                     Dynamic d = statics.get(id);
                     if (v != null && d != null) applyDynamic(v, d);
                     // Its props bound again are handed over again.
-                    if (v instanceof ComponentBox) ((ComponentBox) v).forgetAnimated();
+                    if (v instanceof ComponentBox) {
+                        NshComponent c = ((ComponentBox) v).component;
+                        if (c instanceof RustComponent) ((RustComponent) c).step(seq);
+                        else ((ComponentBox) v).forgetAnimated();
+                    }
                     break;
                 }
                 case GESTURES: {
@@ -625,10 +737,13 @@ final class Mounter {
                     break;
                 case INPUT: input(b, objects); break;
                 case INPUT_VALUE: {
-                    View v = views.get(b.getInt());
+                    int id = b.getInt();
+                    View v = views.get(id);
                     String text = (String) objects[b.getInt()];
                     int count = b.getInt();
-                    if (v instanceof InputBox) ((InputBox) v).setValue(text, count);
+                    if (v instanceof InputBox && ((InputBox) v).setValue(text, count)) {
+                        staleValues.add(id);
+                    }
                     break;
                 }
                 case INPUT_CONTENT: {
@@ -637,7 +752,7 @@ final class Mounter {
                     if (v instanceof InputBox) ((InputBox) v).setContent(px(x), px(y), px(x + w) - px(x), px(y + h) - px(y));
                     break;
                 }
-                case COMMAND: command(b, objects); break;
+                case COMMAND: command(b, objects, seq); break;
                 case COMPONENT: {
                     int id = b.getInt();
                     component(id, string(objects, b.getInt()));
@@ -674,17 +789,29 @@ final class Mounter {
                     View v = views.get(b.getInt());
                     String[] names = new String[b.getInt()];
                     for (int i = 0; i < names.length; i++) names[i] = string(objects, b.getInt());
-                    if (v instanceof ComponentBox) ((ComponentBox) v).slots = names;
+                    if (v instanceof ComponentBox) {
+                        NshComponent c = ((ComponentBox) v).component;
+                        if (c instanceof RustComponent) ((RustComponent) c).step(seq);
+                        else ((ComponentBox) v).slots = names;
+                    }
                     break;
                 }
                 case COMPONENT_PROPS: {
                     View v = views.get(b.getInt());
                     int count = b.getInt();
                     NshComponent c = v instanceof ComponentBox ? ((ComponentBox) v).component : null;
-                    for (int i = 0; i < count; i++) {
-                        String name = string(objects, b.getInt());
-                        String json = string(objects, b.getInt());
-                        if (c != null) c.setProp(name, Json.parse(json));
+                    if (c instanceof RustComponent) {
+                        for (int i = 0; i < count; i++) {
+                            b.getInt();
+                            b.getInt();
+                        }
+                        ((RustComponent) c).step(seq);
+                    } else {
+                        for (int i = 0; i < count; i++) {
+                            String name = string(objects, b.getInt());
+                            String json = string(objects, b.getInt());
+                            if (c != null) c.setProp(name, Json.parse(json));
+                        }
                     }
                     break;
                 }
@@ -697,7 +824,15 @@ final class Mounter {
             layoutAnimation = null;
         }
         created.clear();
+        staleValues.clear();
+        if (!unsizedImages.isEmpty()) loadUnsizedImages();
         finishNavigation();
+        // Commands run before the navigation: a page's `focus()` in the
+        // batch that pushes it finds the page placed only now, so it is
+        // focused before the frame draws.
+        if (pendingFocus.id() != 0) retryFocus();
+        settleKeyboardLeaving();
+        reportMoves();
         outputs(Native.afterBatch(handle(), seq));
     }
 
@@ -775,6 +910,7 @@ final class Mounter {
                         }
                     }
                 }, (image, error) -> placeholderDone(self[0], image));
+                self[0].mounter = this;
                 v = self[0];
                 break;
             }
@@ -824,14 +960,17 @@ final class Mounter {
      */
     void destroyComponents() {
         Notifications.forget(this);
-        // A page's orientations go with the app.
+        // A page's orientations go with the app, and so does a focus
+        // request still waiting (no `DELETE` ends it).
         orientations(0);
+        dropPendingFocus();
         if (audio != null) {
             audio.release();
             audio = null;
         }
         for (int i = 0; i < views.size(); i++) {
             View v = views.valueAt(i);
+            releaseImages(v);
             if (v instanceof ComponentBox) ((ComponentBox) v).destroy();
             if (v instanceof WebBox) ((WebBox) v).destroy();
             if (v instanceof ScrollBox) {
@@ -915,6 +1054,7 @@ final class Mounter {
             return;
         }
         ((ComponentBox) v).attach(factory.create(new NshComponentContext(host, id)));
+        if (((ComponentBox) v).component instanceof TabBarComponent) bottomBarDirty = true;
     }
 
     private static ViewGroup container(View parent) {
@@ -926,6 +1066,8 @@ final class Mounter {
     }
 
     private void insert(int parentId, int childId, int beforeId) {
+        // Moved, not removed: the keyboard is not its to hide.
+        if (keyboardLeaving != null && views.get(childId) == keyboardLeaving) forgetKeyboardLeaving();
         if (insertHosted(parentId, childId, beforeId)) return;
         View parent = views.get(parentId), child = views.get(childId);
         ViewGroup group = container(parent);
@@ -1019,25 +1161,50 @@ final class Mounter {
             } else {
                 v.setAlpha(0);
             }
+            int mirror = mirror(v);
             ValueAnimator a = ValueAnimator.ofFloat(0, 1);
             a.setDuration(t.duration);
             a.setStartDelay(t.delay);
             a.setInterpolator(interpolator(t));
             a.addUpdateListener(x -> {
                 float f = (float) x.getAnimatedValue();
+                // Toward the bound values as they are now (the batch's
+                // outputs set them after this read the view).
+                BoundLook look = looks.get(id);
+                if (look == null) look = UNBOUND;
                 if (t.property == 1) {
-                    v.setScaleX(sx * f);
-                    v.setScaleY(sy * f);
+                    float bx = look.scaleX(mirror != 0 ? -sx : sx);
+                    v.setScaleX((mirror != 0 ? -bx : bx) * f);
+                    v.setScaleY(look.scaleY(sy) * f);
                 } else {
-                    v.setAlpha(alpha * f);
+                    v.setAlpha(look.alpha(alpha) * f);
                 }
             });
             start(a, t);
         }
     }
 
+    private void releaseImages(View view) {
+        if (view instanceof ImageBox) {
+            ImageBox image = (ImageBox) view;
+            cancelImage(image);
+            image.setImage(null, 0);
+        } else if (view instanceof CanvasBox) {
+            ((CanvasBox) view).releaseImages();
+        } else if (view instanceof VideoBox) {
+            ((VideoBox) view).hidePoster();
+        }
+    }
+
     private void delete(int id) {
         View v = views.get(id);
+        // Still in the tree: a subtree released at once comes as deletes
+        // without a remove, and each detaches its view here.
+        if (v != null && v.getParent() != null) noteKeyboardLeaving(v);
+        if (id == pendingFocus.id()) {
+            dropPendingFocus();
+            android.util.Log.w("nsh", "focus(): view " + id + " was removed before it was shown; the request is dropped");
+        }
         if (v != null && managed(v) && v.isFocused()) {
             // The view goes away: report its blur before it leaves the tree.
             v.setOnFocusChangeListener(focusChange);
@@ -1065,7 +1232,7 @@ final class Mounter {
         if (running != null) running.cancel();
         stopEffects(id);
         detach(v);
-        if (v instanceof ImageBox) cancelImage((ImageBox) v);
+        releaseImages(v);
         if (v instanceof WebBox) ((WebBox) v).destroy();
         if (v instanceof VideoBox) ((VideoBox) v).destroy();
         if (v instanceof ComponentBox) ((ComponentBox) v).destroy();
@@ -1088,6 +1255,9 @@ final class Mounter {
         keyParents.delete(id);
         slops.remove(id);
         a11y.remove(id);
+        held.remove(id);
+        looks.remove(id);
+        if (accessibilityClicked == v) accessibilityClicked = null;
     }
 
     private void frame(int id, float x, float y, float w, float h) {
@@ -1105,9 +1275,9 @@ final class Mounter {
             return;
         }
         if (headerItems.contains(id)) {
-            // A header item: the toolbar places it at its size.
+            // A header item: the toolbar (or the row of a leading item and its title) places it at its size.
             headerSizes.put(id, new int[] {px(w), px(h)});
-            if (v.getParent() instanceof android.widget.Toolbar) {
+            if (v.getParent() instanceof android.widget.Toolbar || v.getParent() instanceof StackBox.ScreenBox.HeaderRow) {
                 ViewGroup.LayoutParams p = v.getLayoutParams();
                 p.width = Math.max(1, px(w));
                 p.height = Math.max(1, px(h));
@@ -1116,6 +1286,7 @@ final class Mounter {
             return;
         }
         Box.Frame f = Box.frame(v);
+        boolean wasEmpty = f.right <= f.left || f.bottom <= f.top;
         Transition t = layoutAnimation != null ? layoutAnimation[1] : null;
         // A view never placed has no frame to move from; one placed zero
         // high (a collapsed reveal) or zero wide grows from it, as on iOS.
@@ -1139,26 +1310,35 @@ final class Mounter {
             });
             if (running != null) running.cancel();
             layoutAnimators.put(id, a);
+            f.mover = a;
+            f.toTop = to[1];
+            f.toBottom = to[3];
+            a.addListener(new AnimatorListenerAdapter() {
+                @Override
+                public void onAnimationEnd(Animator animation) {
+                    if (f.mover == animation) f.mover = null;
+                }
+            });
             start(a, t);
         } else {
+            f.mover = null;
             f.left = to[0];
             f.top = to[1];
             f.right = to[2];
             f.bottom = to[3];
             Box.place(v);
         }
+        if (!stacks.isEmpty() && wasEmpty != (to[2] <= to[0] || to[3] <= to[1])) bottomBarDirty = true;
         if (v instanceof ImageBox) loadImage((ImageBox) v);
     }
 
     private Decor decor(View v) {
-        if (v instanceof StackBox.ScreenBox) return ((StackBox.ScreenBox) v).root.decor;
-        if (v instanceof StackBox) return ((StackBox) v).decor;
-        if (v instanceof Box) return ((Box) v).decor;
-        if (v instanceof TextBox) return ((TextBox) v).decor;
-        if (v instanceof ImageBox) return ((ImageBox) v).decor;
-        if (v instanceof ScrollBox) return ((ScrollBox) v).decor;
-        if (v instanceof InputBox) return ((InputBox) v).decor;
-        return null;
+        return Decor.of(v);
+    }
+
+    /** The background color of {@code v}'s decor changed: a native component box tells its component. */
+    private static void filled(View v) {
+        if (v instanceof ComponentBox) ((ComponentBox) v).filled();
     }
 
     private void style(ByteBuffer b) {
@@ -1189,6 +1369,15 @@ final class Mounter {
         boolean originYFraction = b.getInt() == 1;
         float originY = b.getFloat();
         boolean backfaceHidden = b.getInt() != 0;
+        // `clipPath`: whether there is one, then its offsets, fractions and
+        // radii (`encode.rs` `view_style`).
+        boolean hasClip = b.getInt() != 0;
+        float[] clip = new float[12];
+        for (int i = 0; i < 12; i++) clip[i] = b.getFloat();
+        for (int i = 0; i < 4; i++) {
+            clip[i] *= density;
+            clip[8 + i] *= density;
+        }
         Effects fx = Effects.read(b, density);
         d.opacity = opacity;
         d.background = background;
@@ -1215,6 +1404,8 @@ final class Mounter {
             decor.originY = originYFraction ? originY : originY * density;
             decor.originYFraction = originYFraction;
             decor.backfaceHidden = backfaceHidden;
+            decor.clipPath = hasClip ? clip : null;
+            if (!stacks.isEmpty() && decor.hidden != fx.hidden) bottomBarDirty = true;
             decor.hidden = fx.hidden;
             decor.boxShadows = fx.shadows;
             decor.boxShadowColors = fx.shadowColors;
@@ -1250,7 +1441,7 @@ final class Mounter {
         applyDynamic(v, d);
         if (from != null) transition(v, id, decor, from, d, fx);
         if (keyframesChanged) keyframes(v, id, fx);
-        v.invalidate();
+        Decor.owner(v).invalidate();
     }
 
     /** The effects last applied to each view. */
@@ -1265,10 +1456,13 @@ final class Mounter {
         final int[] borderColors = new int[4];
         final float[] radii = new float[4];
         final float[] borderWidths = new float[4];
+        /** The clip path on screen (mid-transition included), or null. */
+        final float[] clipPath;
         final float opacity, tx, ty, sx, sy, rotate;
 
         Snapshot(View v, Decor decor, Dynamic d) {
             fill = decor != null ? decor.fill : 0;
+            clipPath = decor != null && decor.clipPath != null ? decor.clipPath.clone() : null;
             if (decor != null) {
                 System.arraycopy(decor.borderColors, 0, borderColors, 0, 4);
                 System.arraycopy(decor.radii, 0, radii, 0, 4);
@@ -1315,6 +1509,12 @@ final class Mounter {
         final float[] widths = decor != null ? decor.borderWidths.clone() : new float[4];
         final int props = fx.transitionProps;
         boolean colors = (props & 1) != 0, opacity = (props & 2) != 0, transform = (props & 4) != 0, shape = (props & 16) != 0;
+        // The clip path moves edge by edge (`TransitionProps::CLIP_PATH`);
+        // to or from none it changes at once, as in CSS.
+        final float[] clipTo = decor != null ? decor.clipPath : null;
+        final boolean clip = (props & 32) != 0 && clipTo != null && from.clipPath != null
+                && !java.util.Arrays.equals(clipTo, from.clipPath);
+        final float[] clipNow = clip ? from.clipPath.clone() : null;
         ValueAnimator a = ValueAnimator.ofFloat(0, 1);
         a.setDuration((long) fx.transitionDuration);
         a.setStartDelay((long) fx.transitionDelay);
@@ -1326,6 +1526,7 @@ final class Mounter {
                 if (colors) {
                     decor.fill = lerpColor(from.fill, fill, t);
                     for (int i = 0; i < 4; i++) decor.borderColors[i] = lerpColor(from.borderColors[i], borders[i], t);
+                    filled(v);
                 }
                 if (shape) {
                     for (int i = 0; i < 4; i++) {
@@ -1335,6 +1536,11 @@ final class Mounter {
                     // Same as above: the ripple's cached mask must follow the
                     // animated shape (e.g. the press corner morph).
                     rippleMaskDirty(id);
+                }
+                if (clip) {
+                    for (int i = 0; i < 12; i++) clipNow[i] = from.clipPath[i] + (clipTo[i] - from.clipPath[i]) * t;
+                    for (int i = 8; i < 12; i++) clipNow[i] = Math.max(0, clipNow[i]);
+                    decor.clipPath = clipNow;
                 }
             }
             now.opacity = opacity ? from.opacity + (to.opacity - from.opacity) * t : to.opacity;
@@ -1354,7 +1560,7 @@ final class Mounter {
             // back).
             if (decor != null) System.arraycopy(decor.borderColors, 0, now.borderColors, 0, 4);
             applyDynamic(v, now);
-            v.invalidate();
+            Decor.owner(v).invalidate();
         });
         a.addListener(new AnimatorListenerAdapter() {
             @Override
@@ -1367,7 +1573,9 @@ final class Mounter {
         if (decor != null && colors) {
             decor.fill = from.fill;
             System.arraycopy(from.borderColors, 0, decor.borderColors, 0, 4);
+            filled(v);
         }
+        if (clip) decor.clipPath = clipNow;
         a.start();
     }
 
@@ -1432,6 +1640,17 @@ final class Mounter {
         });
         keyframeAnimators.put(id, a);
         a.start();
+        if (v instanceof Node) keyframeVisibility(id, v.isShown() && v.getWindowVisibility() == View.VISIBLE);
+    }
+
+    void keyframeVisibility(int id, boolean visible) {
+        ValueAnimator animator = keyframeAnimators.get(id);
+        if (animator == null || animator.getRepeatCount() != ValueAnimator.INFINITE) return;
+        if (visible && animator.isPaused()) {
+            animator.resume();
+        } else if (!visible && !animator.isPaused()) {
+            animator.pause();
+        }
     }
 
     // --- Interaction states (`active:`, `hover:`, `focus:`) ---------------
@@ -1488,15 +1707,17 @@ final class Mounter {
 
     /** Mouse event `kind`: where the pointer is in `v` and in its root view (dp). */
     private void mouse(int id, int kind, View v, android.view.MotionEvent e) {
+        long handle = handle();
+        if (handle == 0) return;
         // The surface, or the window of the modal the view is in.
         View root = v.getRootView() == host.getRootView() ? host : v.getRootView();
         int[] at = new int[2], rootAt = new int[2];
         v.getLocationOnScreen(at);
         root.getLocationOnScreen(rootAt);
         float d = density;
-        Native.mouse(handle(), id, kind, e.getX() / d, e.getY() / d,
+        Native.mouse(handle, id, kind, e.getX() / d, e.getY() / d,
                 (e.getX() + at[0] - rootAt[0]) / d, (e.getY() + at[1] - rootAt[1]) / d,
-                modifiers(e.getMetaState()));
+                modifiers(e.getMetaState()), TouchTracker.pointerKind(e, 0));
     }
 
     /**
@@ -1510,7 +1731,8 @@ final class Mounter {
         if (next == states) return;
         currentStates.put(id, next);
         int reported = trackedStates.get(id) | STATE_FOCUSED;
-        if ((reported & bit) != 0) Native.states(handle(), id, next & reported);
+        long handle = handle();
+        if ((reported & bit) != 0 && handle != 0) Native.states(handle, id, next & reported);
     }
 
     /**
@@ -1549,28 +1771,55 @@ final class Mounter {
         // A cell flips back last: its x translation and rotations about the
         // y and z axes turn around.
         float back = mirror == 2 ? -1 : 1;
-        Effects.Motion m = motions.get(v instanceof Node ? ((Node) v).nodeId() : -1);
+        int id = v instanceof Node ? ((Node) v).nodeId() : -1;
+        Effects.Motion m = motions.get(id);
         float ma = m != null ? m.alpha : 1, ms = m != null ? m.scale : 1;
         float mr = m != null ? m.rotate : 0, mty = m != null ? m.ty : 0;
-        v.setAlpha(d.opacity * ma);
-        v.setTranslationX(back * d.tx * density);
-        v.setTranslationY(d.ty * density + mty);
-        v.setScaleX((mirror != 0 ? -d.sx : d.sx) * ms);
-        v.setScaleY(d.sy * ms);
-        v.setRotation(back * (d.rotate + mr));
-        v.setRotationX(d.rotateX);
-        v.setRotationY(back * d.rotateY);
-        setPerspective(v, d.perspective);
+        // The bound properties show their animated values over the style's,
+        // set as `animated` sets them: the animator sends one again only once
+        // it changes, and this runs on every frame of a transition or keyframes.
+        BoundLook look = looks.get(id);
+        if (look == null) look = UNBOUND;
+        v.setAlpha(look.alpha(d.opacity * ma));
+        v.setTranslationX(back * look.translationX(d.tx) * density);
+        v.setTranslationY(look.has(2) ? look.values[2] * density : d.ty * density + mty);
+        float sx = look.scaleX(d.sx * ms);
+        v.setScaleX(mirror != 0 ? -sx : sx);
+        v.setScaleY(look.scaleY(d.sy * ms));
+        v.setRotation(back * look.rotation(d.rotate + mr));
+        v.setRotationX(look.rotationX(d.rotateX));
+        v.setRotationY(back * look.rotationY(d.rotateY));
+        setPerspective(v, look.perspective(d.perspective));
+        // A sticky cell's translation is where its scroll view pins it: pin it
+        // again over the style's. The first batch sets a cell's style after
+        // its sticky range, and a later style change (a header that changes
+        // its color while pinned) would put it back in the flow until the
+        // next scroll.
+        if (!stickyHosts.isEmpty() && v instanceof Node) {
+            ScrollBox host = stickyHosts.get(((Node) v).nodeId());
+            if (host != null) host.pinSticky();
+        }
         Decor backface = decor(v);
         if (backface != null) backface.applyBackface(v);
         Decor decor = decor(v);
-        if (decor != null && (decor.fill != d.background || !java.util.Arrays.equals(decor.borderColors, d.borderColors))) {
-            decor.fill = d.background;
-            System.arraycopy(d.borderColors, 0, decor.borderColors, 0, 4);
-            v.invalidate();
+        int fill = look.fill(d.background);
+        if (decor != null) {
+            boolean changed = decor.fill != fill;
+            for (int i = 0; i < 4; i++) changed |= decor.borderColors[i] != look.border(d.borderColors[i]);
+            if (changed) {
+                decor.fill = fill;
+                for (int i = 0; i < 4; i++) decor.borderColors[i] = look.border(d.borderColors[i]);
+                Decor.owner(v).invalidate();
+                filled(v);
+            }
         }
-        if (v instanceof TextBox) ((TextBox) v).setColor(false, 0);
+        if (v instanceof TextBox) {
+            ((TextBox) v).setColor(look.has(12), look.has(12) ? Float.floatToRawIntBits(look.values[12]) : 0);
+        }
     }
+
+    /** The look of a view nothing is bound on. */
+    private static final BoundLook UNBOUND = new BoundLook();
 
     /**
      * `perspective` as a camera distance (React Native's normalization), set
@@ -1670,7 +1919,7 @@ final class Mounter {
                 return android.graphics.PixelFormat.TRANSLUCENT;
             }
         };
-        android.graphics.drawable.RippleDrawable ripple = new android.graphics.drawable.RippleDrawable(
+        android.graphics.drawable.RippleDrawable ripple = new Ripple(
                 android.content.res.ColorStateList.valueOf(c), null, mask);
         if (radius >= 0) ripple.setRadius(Math.round(radius * density));
         f.ripple = ripple;
@@ -1736,7 +1985,9 @@ final class Mounter {
             rippleRadius = b.getFloat();
         }
         if (b.getInt() != 0) {
-            panActivations.put(id, new float[] {b.getFloat(), b.getFloat(), b.getFloat(), b.getFloat()});
+            // The offsets, then the way it activates in and its edge (`encode.rs`).
+            panActivations.put(id, new float[] {
+                b.getFloat(), b.getFloat(), b.getFloat(), b.getFloat(), b.getInt(), b.getInt()});
         } else {
             panActivations.remove(id);
         }
@@ -1775,6 +2026,7 @@ final class Mounter {
         int keyParent = b.getInt();
         if (keyParent >= 0) keyParents.put(id, keyParent);
         else keyParents.delete(id);
+        boolean sheetScrollHandoff = b.getInt() != 0;
         if (v == null) return;
         if (v instanceof TextBox) ((TextBox) v).continuesText = continuesText;
         SelectableView area = selectableViews.get(id);
@@ -1796,12 +2048,16 @@ final class Mounter {
         if (v instanceof Box) {
             Box box = (Box) v;
             box.pointerEvents = pointerEvents;
+            box.sheetScrollHandoff = sheetScrollHandoff;
         }
         if (v instanceof InputBox) ((InputBox) v).pointerEvents = pointerEvents;
         if (v instanceof TextBox) ((TextBox) v).a11y = a;
+        A11y before = a11y.get(id);
         a11y.put(id, a);
         a.apply(v);
         updateFocusable(id, v);
+        // After the new delegate is in place: services answer by querying the node.
+        a.changed(v, before);
         if (v instanceof ScrollBox) keyScroll((ScrollBox) v, nativeId);
     }
 
@@ -1813,17 +2069,16 @@ final class Mounter {
     /** A canvas's drawing; loads the images it draws (an SVG as its rasterized bitmap). */
     private void drawing(CanvasBox canvas, int[] code, Object[] objects) {
         for (String uri : canvas.setDrawing(code, objects)) {
-            if (canvas.images.containsKey(uri)) continue;
+            if (canvas.hasImage(uri)) continue;
             // At their natural size: the drawing may scale them anyway.
             Images.Image cached = images.request(uri, 0, 0, (image, error) -> {
                 if (image != null) {
-                    canvas.images.put(uri, image);
-                    canvas.invalidate();
+                    canvas.imageReady(uri, image);
                 } else {
                     android.util.Log.w("nsh", "canvas image failed: " + error);
                 }
             });
-            if (cached != null) canvas.images.put(uri, cached);
+            if (cached != null) canvas.imageReady(uri, cached);
         }
     }
 
@@ -1850,8 +2105,13 @@ final class Mounter {
 
     void outputs(float[] out) {
         if (out == null || out.length == 0) return;
+        // A view's values come one after another (`animation.rs`): whether it
+        // is in sight, two walks up its ancestors, is asked once per view.
+        View sightOf = null;
+        boolean shown = false;
         for (int i = 1; i + 2 < out.length; i += 3) {
-            View v = views.get(Float.floatToRawIntBits(out[i]));
+            int id = Float.floatToRawIntBits(out[i]);
+            View v = views.get(id);
             if (v == null) continue;
             float value = out[i + 2];
             int prop = (int) out[i + 1];
@@ -1866,57 +2126,203 @@ final class Mounter {
                 if (v instanceof CanvasBox) ((CanvasBox) v).setSlot(prop - CANVAS_ARG, value);
                 continue;
             }
+            if (prop <= LAST_LOOK) {
+                BoundLook look = looks.get(id);
+                if (look == null) looks.put(id, look = new BoundLook());
+                look.put(prop, value);
+                if (v != sightOf) {
+                    sightOf = v;
+                    shown = inSight(v);
+                }
+                if (!shown) {
+                    look.held |= 1 << prop;
+                    if (held.get(id) == null) held.put(id, look);
+                    listenForHeld();
+                    continue;
+                }
+                look.held &= ~(1 << prop);
+            }
+            animated(v, id, prop, value);
+        }
+        if (held.size() > 0) showHeld();
+        if (out[0] != 0) host.requestFrames();
+        else reportMoves();
+    }
+
+    /**
+     * The view whose animated transform {@link #transform} is setting, or null. View's
+     * transform setters report a subtree change to accessibility whenever the value moves:
+     * set every frame, that is a content change event every 100 ms for as long as the
+     * animation runs (a looping spinner keeps a screen reader busy, and `uiautomator`
+     * never finds the window idle). As with the platform's own view animations, the frames
+     * report nothing: the NSH views on the way up hold the report ({@link #holdsReport}).
+     * The view keeps the change pending, and reports nothing else of its own meanwhile,
+     * until {@link #reportMoves} sends it: once the animations rest, and after each batch
+     * (where whatever else it shows changes).
+     */
+    View animating;
+    /** The views whose reports the frames held. */
+    private final java.util.ArrayList<View> moved = new java.util.ArrayList<>();
+
+    /**
+     * Whether a subtree change {@code source} reports is an animated frame's, held until
+     * {@link #reportMoves}. NSH's view groups ask before passing the report up.
+     */
+    boolean holdsReport(View source) {
+        if (animating == null) return false;
+        if (!moved.contains(source)) moved.add(source);
+        return true;
+    }
+
+    /** Sends the subtree changes the animated frames held, which also clears them on the views. */
+    void reportMoves() {
+        for (int i = 0; i < moved.size(); i++) {
+            View v = moved.get(i);
+            ViewParent parent = v.getParent();
+            // Detached since: attaching it again cleared the pending change.
+            if (parent != null && v.isAttachedToWindow()) {
+                parent.notifySubtreeAccessibilityStateChanged(v, v,
+                        android.view.accessibility.AccessibilityEvent.CONTENT_CHANGE_TYPE_SUBTREE);
+            }
+        }
+        moved.clear();
+    }
+
+
+    /** The last property code of a view's look (alpha through a text's color, `animation.rs`). */
+    private static final int LAST_LOOK = BoundLook.LAST;
+
+    /**
+     * Each view's bound look as the animator last sent it, which {@link #applyDynamic} puts over the style's: the
+     * animator sends a value only when it changes, and a transition's or keyframes' frames rewrite the whole look.
+     */
+    private final SparseArray<BoundLook> looks = new SparseArray<>();
+
+    /**
+     * The views whose latest animated look came out of sight ({@link BoundLook#held}), set once they come
+     * into sight. A view's look changing out of sight (a loop on a card
+     * scrolled away) would make the window draw a frame for nothing on every
+     * tick: HWUI redraws the window for any view that changes, seen or not.
+     */
+    private final SparseArray<BoundLook> held = new SparseArray<>();
+    private final android.graphics.Rect sight = new android.graphics.Rect();
+    /** Sets the held values of the views come into sight before a frame draws (a scroll, a pop). */
+    private android.view.ViewTreeObserver.OnPreDrawListener heldListener;
+
+    /**
+     * Whether `v` may show: its parent is shown and partly on screen. The
+     * parent, not the view: a view moved out by its own transform would
+     * otherwise never move back in.
+     */
+    private boolean inSight(View v) {
+        if (!(v.getParent() instanceof View)) return true;
+        View parent = (View) v.getParent();
+        return parent.isShown() && parent.getGlobalVisibleRect(sight);
+    }
+
+    private void listenForHeld() {
+        if (heldListener != null) return;
+        heldListener = () -> {
+            showHeld();
+            return true;
+        };
+        host.getViewTreeObserver().addOnPreDrawListener(heldListener);
+    }
+
+    /** Sets the held values of the views now in sight. */
+    private void showHeld() {
+        for (int i = held.size() - 1; i >= 0; i--) {
+            BoundLook h = held.valueAt(i);
+            int id = held.keyAt(i);
+            View v = views.get(id);
+            if (h.held != 0 && v != null && !inSight(v)) continue;
+            held.removeAt(i);
+            int mask = h.held;
+            h.held = 0;
+            if (v == null) continue;
+            for (int prop = 0; prop <= LAST_LOOK; prop++) {
+                if ((mask & (1 << prop)) != 0) animated(v, id, prop, h.values[prop]);
+            }
+        }
+        if (held.size() == 0 && heldListener != null) {
+            android.view.ViewTreeObserver observer = host.getViewTreeObserver();
+            if (observer.isAlive()) observer.removeOnPreDrawListener(heldListener);
+            heldListener = null;
+        }
+    }
+
+    /** Sets animated transform property `prop` of `v`, its accessibility report held ({@link #animating}). */
+    private void transform(View v, int prop, float value) {
+        animating = v;
+        try {
             switch (prop) {
-                case 0: v.setAlpha(Math.max(0, Math.min(1, value))); break;
                 case 1: v.setTranslationX((mirror(v) == 2 ? -1 : 1) * value * density); break;
                 case 2: v.setTranslationY(value * density); break;
                 case 3: v.setScaleX(mirror(v) != 0 ? -value : value); v.setScaleY(value); break;
                 case 4: v.setScaleX(mirror(v) != 0 ? -value : value); break;
                 case 5: v.setScaleY(value); break;
                 case 6: v.setRotation((mirror(v) == 2 ? -1 : 1) * value); break;
-                case 8:
-                case 9: {
-                    if ((int) out[i + 1] == 8) v.setRotationX(value);
-                    else v.setRotationY((mirror(v) == 2 ? -1 : 1) * value);
-                    Decor decor = decor(v);
-                    if (decor != null) decor.applyBackface(v);
-                    break;
-                }
-                case 10: setPerspective(v, value); break;
-                case 7: {
-                    Decor decor = decor(v);
-                    int color = Float.floatToRawIntBits(value);
-                    if (decor != null && decor.fill != color) {
-                        decor.fill = color;
-                        v.invalidate();
-                    }
-                    break;
-                }
-                case 11: {
-                    Decor decor = decor(v);
-                    int color = Float.floatToRawIntBits(value);
-                    if (decor != null && (decor.borderColors[0] != color || decor.borderColors[1] != color
-                            || decor.borderColors[2] != color || decor.borderColors[3] != color)) {
-                        java.util.Arrays.fill(decor.borderColors, color);
-                        v.invalidate();
-                    }
-                    break;
-                }
-                case 12:
-                    if (v instanceof TextBox) ((TextBox) v).setColor(true, Float.floatToRawIntBits(value));
-                    break;
-                case 15: {
-                    // A sticky cell sticks further in: its scroll view pins it again.
-                    int id = Float.floatToRawIntBits(out[i]);
-                    Float old = stickyOffsets.put(id, value * density);
-                    ScrollBox s = stickyHosts.get(id);
-                    if (s != null && (old == null || old != value * density)) s.pinSticky();
-                    break;
-                }
+                case 8: v.setRotationX(value); break;
+                case 9: v.setRotationY((mirror(v) == 2 ? -1 : 1) * value); break;
                 default: break;
             }
+        } finally {
+            animating = null;
         }
-        if (out[0] != 0) host.requestFrames();
+    }
+
+    /** Sets animated property `prop` of view `id`. */
+    private void animated(View v, int id, int prop, float value) {
+        switch (prop) {
+            case 0: v.setAlpha(Math.max(0, Math.min(1, value))); break;
+            case 1:
+            case 2:
+            case 3:
+            case 4:
+            case 5:
+            case 6:
+                transform(v, prop, value);
+                break;
+            case 8:
+            case 9: {
+                transform(v, prop, value);
+                Decor decor = decor(v);
+                if (decor != null) decor.applyBackface(v);
+                break;
+            }
+            case 10: setPerspective(v, value); break;
+            case 7: {
+                Decor decor = decor(v);
+                int color = Float.floatToRawIntBits(value);
+                if (decor != null && decor.fill != color) {
+                    decor.fill = color;
+                    Decor.owner(v).invalidate();
+                    filled(v);
+                }
+                break;
+            }
+            case 11: {
+                Decor decor = decor(v);
+                int color = Float.floatToRawIntBits(value);
+                if (decor != null && (decor.borderColors[0] != color || decor.borderColors[1] != color
+                        || decor.borderColors[2] != color || decor.borderColors[3] != color)) {
+                    java.util.Arrays.fill(decor.borderColors, color);
+                    Decor.owner(v).invalidate();
+                }
+                break;
+            }
+            case 12:
+                if (v instanceof TextBox) ((TextBox) v).setColor(true, Float.floatToRawIntBits(value));
+                break;
+            case 15: {
+                // A sticky cell sticks further in: its scroll view pins it again.
+                Float old = stickyOffsets.put(id, value * density);
+                ScrollBox s = stickyHosts.get(id);
+                if (s != null && (old == null || old != value * density)) s.pinSticky();
+                break;
+            }
+            default: break;
+        }
     }
 
     // --- Navigation ----------------------------------------------------------
@@ -1989,10 +2395,13 @@ final class Mounter {
         o.titleView = b.getInt();
         o.headerHeight = b.getFloat();
         o.backTitle = string(objects, b.getInt());
+        o.centerTitle = b.getInt() == 1;
+        o.hidesBottomBar = b.getInt() != 0;
         screenOptions.put(id, o);
         dirtyScreens.add(id);
         int stack = hosts.get(id, -1);
         if (stack >= 0) dirtyStacks.add(stack);
+        bottomBarDirty = true;
     }
 
     private static int skip(ByteBuffer b) {
@@ -2006,8 +2415,20 @@ final class Mounter {
             View v = views.get(id);
             if (v instanceof StackBox) {
                 StackBox stack = (StackBox) v;
-                for (int s : stack.screens) dirtyScreens.add(s);
+                for (int s : stack.screens) {
+                    dirtyScreens.add(s);
+                    // The transition reads each screen's animation and hidesBottomBar:
+                    // a screen mounted in this batch is configured only below, so give
+                    // it its options before the stack reconciles and animates it in.
+                    View sv = views.get(s);
+                    ScreenOptions so = screenOptions.get(s);
+                    if (sv instanceof StackBox.ScreenBox && so != null) {
+                        ((StackBox.ScreenBox) sv).animation = so.animation;
+                        ((StackBox.ScreenBox) sv).hidesBottomBar = so.hidesBottomBar;
+                    }
+                }
                 stack.reconcile();
+                bottomBarDirty = true;
             }
         }
         dirtyStacks.clear();
@@ -2022,7 +2443,7 @@ final class Mounter {
             ScreenOptions below = canGoBack ? screenOptions.get(((StackBox) stack).screens.get(index - 1)) : null;
             ((StackBox.ScreenBox) v).configure(this, o.title, o.shown, o.transparent, o.tint, o.background,
                     o.titleColor, o.backVisible, o.gesture, o.preventBack, o.animation, o.left, o.right, o.titleView,
-                    o.headerHeight, canGoBack, below != null ? below.backTitle : null);
+                    o.headerHeight, o.centerTitle, o.hidesBottomBar, canGoBack, below != null ? below.backTitle : null);
             reportScreenInsets(id, o);
         }
         dirtyScreens.clear();
@@ -2040,6 +2461,10 @@ final class Mounter {
             }
         }
         dirtyModals.clear();
+        if (bottomBarDirty) {
+            bottomBarDirty = false;
+            for (StackBox s : stacks) s.syncBottomBar(false);
+        }
         updateBack();
     }
 
@@ -2063,11 +2488,13 @@ final class Mounter {
     /** Reports `onInsets` (dp): left / right packed in the count. */
     void insets(int id, float top, float right, float bottom, float left) {
         int packed = (Math.round(left) << 16) | (Math.round(right) & 0xffff);
-        Native.event(handle(), id, Native.INSETS, null, packed, top, bottom);
+        event(id, Native.INSETS, null, packed, top, bottom);
     }
 
     void rootSize(int id, float w, float h, float top, float right, float bottom, float left) {
-        Native.rootSize(handle(), id, w, h, top, right, bottom, left);
+        long handle = handle();
+        if (handle == 0) return;
+        Native.rootSize(handle, id, w, h, top, right, bottom, left);
         insets(id, top, right, bottom, left);
     }
 
@@ -2077,7 +2504,7 @@ final class Mounter {
      * by asking JS: the system asks synchronously.
      */
     boolean wantsBack() {
-        if (!shownModals.isEmpty()) return true;
+        if (!shownModals.isEmpty() || hasSelection()) return true;
         return backStack() != null || wants(1, Native.BACK_PRESS);
     }
 
@@ -2097,6 +2524,35 @@ final class Mounter {
             if (window != null) windows.add(window);
         }
         return windows;
+    }
+
+    /**
+     * The control a native component draws for the app (a {@code MenuButton}'s
+     * button) that the test agent presses: in the view of a node whose
+     * {@code testID} is {@code testId}, or labelled {@code label}; null when
+     * none shows.
+     */
+    View componentControl(String testId, String label) {
+        for (int i = 0; i < views.size(); i++) {
+            View v = views.valueAt(i);
+            if (!(v instanceof ComponentBox) || ((ComponentBox) v).component == null) continue;
+            View control = ((ComponentBox) v).component.view();
+            if (!control.isClickable() || !control.isShown()) continue;
+            if (label != null) {
+                CharSequence name = control.getContentDescription();
+                if (name != null && label.contentEquals(name)) return control;
+                continue;
+            }
+            for (int j = 0; j < a11y.size(); j++) {
+                if (!testId.equals(a11y.valueAt(j).testId)) continue;
+                View named = views.get(a11y.keyAt(j));
+                for (View at = v; named != null && at != null;
+                        at = at.getParent() instanceof View ? (View) at.getParent() : null) {
+                    if (at == named) return control;
+                }
+            }
+        }
+        return null;
     }
 
     /** The window of the topmost dialog shown, or null. */
@@ -2123,15 +2579,108 @@ final class Mounter {
         updateBack();
     }
 
+    // --- Moving to the activity made again ------------------------------------------
+
+    /** The view focused in the host's window as it left the activity. */
+    private View movedFocus;
+    /** The text field the software keyboard was up for as it left the activity. */
+    private View movedKeyboard;
+    /** What shows the alerts taken off the activity that went again, in the new one. */
+    private final java.util.ArrayList<Runnable> movedDialogs = new java.util.ArrayList<>();
+
+    /**
+     * The activity goes, to be made again for a configuration change ({@link NshView#leaveActivity}): what the app
+     * shows in windows of the activity's own goes off it now, or the activity would leak with them. Dialogs and
+     * alerts come back in {@link #enterWindows}; menus close, as when the user leaves them.
+     */
+    void leaveWindows() {
+        moving = true;
+        movedKeyboard = fieldWithKeyboard();
+        movedFocus = host.findFocus();
+        SystemMenus.dismissOf(context);
+        java.util.ArrayList<java.util.function.Supplier<Runnable>> alerts = new java.util.ArrayList<>();
+        for (int i = 0; i < dialogMoves.size(); i++) alerts.add(dialogMoves.valueAt(i));
+        for (java.util.function.Supplier<Runnable> alert : alerts) movedDialogs.add(alert.get());
+        // Those still going too: their dismissal ends now.
+        for (int i = 0; i < modals.size(); i++) modals.valueAt(i).leaveWindow();
+    }
+
+    /**
+     * The view is destroyed ({@link NshView#destroy}): its dialogs go now, as when the activity goes
+     * ({@link ModalHost#leaveWindow}), and do not come back. No {@code DELETE} closes them any more, so their windows
+     * would otherwise stay over the activity until it goes, and a window still laid out reports its insets
+     * ({@code ModalHost.Container#report}) through the handle {@link NshView#destroy} has released.
+     */
+    void closeModals() {
+        for (int i = 0; i < modals.size(); i++) modals.valueAt(i).leaveWindow();
+    }
+
+    /** Shows the dialogs and alerts {@link #leaveWindows} took in the activity made again, the focus as it was. */
+    void enterWindows() {
+        for (ModalHost m : shownModals) m.enterWindow();
+        for (Runnable show : movedDialogs) show.run();
+        movedDialogs.clear();
+        View focus = movedFocus;
+        movedFocus = null;
+        if (focus != null && focus.getRootView() == host.getRootView()) focus.requestFocus();
+        applySystemBars();
+        moving = false;
+        // The keyboard comes back up for its field once its window has the focus.
+        View field = movedKeyboard;
+        movedKeyboard = null;
+        for (View v = field; v != null; v = v.getParent() instanceof View ? (View) v.getParent() : null) {
+            if (v instanceof InputBox) {
+                ((InputBox) v).focus();
+                break;
+            }
+        }
+    }
+
+    /** The text field the software keyboard is up for: the focus of the topmost window, the host's or a dialog's. */
+    private View fieldWithKeyboard() {
+        View field = shownModals.isEmpty() ? host.findFocus() : shownModals.get(shownModals.size() - 1).focus();
+        if (field == null || !field.onCheckIsTextEditor()) return null;
+        if (Build.VERSION.SDK_INT < 30) return field;
+        android.view.WindowInsets insets = field.getRootWindowInsets();
+        return insets != null && insets.isVisible(android.view.WindowInsets.Type.ime()) ? field : null;
+    }
+
     /** Whether the app's back listeners hear the button before the stacks. */
     boolean listensToBack() {
         return wants(1, Native.BACK_PRESS);
+    }
+
+    /**
+     * Whether the app follows the back gesture itself: it listens to the
+     * gesture's steps ({@code BackHandler.on("progress")}) and no modal
+     * takes the gesture. The stacks then leave it to the app.
+     */
+    boolean followsBack() {
+        return shownModals.isEmpty() && wants(1, Native.BACK_PROGRESS);
+    }
+
+    /**
+     * A step of the back gesture the app follows: {@code phase} is
+     * {@code "start"}, {@code "move"}, {@code "end"} or {@code "cancel"},
+     * {@code progress} from 0 to 1, {@code edge} {@code "left"},
+     * {@code "right"} or null.
+     */
+    void backProgress(String phase, float progress, String edge) {
+        if (edge == null) {
+            eventMap(1, Native.BACK_PROGRESS, new String[] {"phase", "progress"},
+                    new Object[] {phase, (double) progress});
+        } else {
+            eventMap(1, Native.BACK_PROGRESS, new String[] {"phase", "progress", "edge"},
+                    new Object[] {phase, (double) progress, edge});
+        }
     }
 
     /** The back button: the newest modal asks to close, else the app's
      * listeners hear it (and send {@code Command::Back} when none takes it),
      * else the innermost stack pops. Returns false if nothing did. */
     boolean handleBack() {
+        // A selection goes first, as TextView's: back ends it and goes no further.
+        if (endSelection()) return true;
         if (!shownModals.isEmpty()) {
             shownModals.get(shownModals.size() - 1).backPressed();
             return true;
@@ -2163,7 +2712,7 @@ final class Mounter {
 
     // --- Images ------------------------------------------------------------
 
-    private void image(int id, String uri, int mode, String placeholder, int blurPx, int fadeMs) {
+    private void image(int id, String uri, int mode, String placeholder, int blurPx, int fadeMs, boolean transientSource, boolean transientPlaceholder) {
         View v = views.get(id);
         if (!(v instanceof ImageBox)) return;
         ImageBox image = (ImageBox) v;
@@ -2171,7 +2720,9 @@ final class Mounter {
         image.fadeMs = fadeMs;
         boolean same = (uri == null ? image.uri == null : uri.equals(image.uri))
                 && (placeholder == null ? image.placeholderUri == null : placeholder.equals(image.placeholderUri))
-                && blurPx == image.blurPx;
+                && blurPx == image.blurPx
+                && transientSource == image.transientSource
+                && transientPlaceholder == image.transientPlaceholder;
         if (same) {
             image.invalidate();
             return;
@@ -2179,57 +2730,99 @@ final class Mounter {
         cancelImage(image);
         image.setImage(null, 0);
         image.imageShown = false;
+        image.imageSettled = false;
+        image.placeholderSettled = false;
         image.uri = uri;
         image.placeholderUri = placeholder;
         image.blurPx = blurPx;
+        image.transientSource = transientSource;
+        image.transientPlaceholder = transientPlaceholder;
         loadImage(image);
     }
 
     private void loadImage(ImageBox image) {
-        if (image.requestedPx > 0 || image.placeholderPx > 0) return;
+        int maxPx = longestSide(image);
+        if (maxPx <= 0) {
+            if (wantsLoad(image)) unsizedImages.add(image);
+            return;
+        }
+        loadImage(image, maxPx);
+    }
+
+    private static int longestSide(ImageBox image) {
         Box.Frame f = Box.frame(image);
-        int maxPx = Math.max(f.right - f.left, f.bottom - f.top);
-        if (maxPx <= 0) return;
-        if (image.uri != null && !image.imageShown) {
+        return Math.max(f.right - f.left, f.bottom - f.top);
+    }
+
+    /** Whether {@link #loadImage(ImageBox, int)} would request the source or the placeholder. */
+    private static boolean wantsLoad(ImageBox image) {
+        return (image.uri != null && !image.imageSettled && image.requestedPx == 0)
+                || (image.placeholderUri != null
+                        && !image.imageShown
+                        && !image.placeholderSettled
+                        && image.placeholderPx == 0);
+    }
+
+    /** Loads the images still without a size at the end of a batch. */
+    private void loadUnsizedImages() {
+        for (int i = 0; i < unsizedImages.size(); i++) {
+            ImageBox image = unsizedImages.get(i);
+            if (views.get(image.id) == image && longestSide(image) <= 0) loadImage(image, Images.UNSIZED);
+        }
+        unsizedImages.clear();
+    }
+
+    private void loadImage(ImageBox image, int maxPx) {
+        if (image.uri != null && !image.imageSettled && image.requestedPx == 0) {
             image.requestedPx = maxPx;
-            Images.Image cached = images.request(image.uri, maxPx, image.blurPx, image.callback);
+            Images.Image cached = images.request(image.uri, maxPx, image.blurPx, !image.transientSource, image.callback);
             if (cached != null) {
                 image.requestedPx = 0;
                 image.setImage(cached, 0);
                 image.imageShown = true;
+                image.imageSettled = true;
+                image.placeholderSettled = true;
                 loaded(image, cached);
             } else if (wants(image.id, Native.LOAD_START)) {
                 event(image.id, Native.LOAD_START);
             }
         }
         // The placeholder, until the image shows.
-        if (image.placeholderUri != null && !image.imageShown) {
+        if (image.placeholderUri != null
+                && !image.imageShown
+                && !image.placeholderSettled
+                && image.placeholderPx == 0) {
             image.placeholderPx = maxPx;
-            Images.Image cached = images.request(image.placeholderUri, maxPx, 0, image.placeholderCallback);
+            Images.Image cached = images.request(image.placeholderUri, maxPx, 0, !image.transientPlaceholder, image.placeholderCallback);
             if (cached != null) {
                 image.placeholderPx = 0;
                 image.setImage(cached, 0);
+                image.placeholderSettled = true;
             }
         }
     }
 
     private void cancelImage(ImageBox image) {
-        if (image.uri != null && image.requestedPx > 0) images.cancel(image.uri, image.requestedPx, image.blurPx, image.callback);
-        if (image.placeholderUri != null && image.placeholderPx > 0) {
+        if (image.uri != null && image.requestedPx != 0) images.cancel(image.uri, image.requestedPx, image.blurPx, image.callback);
+        if (image.placeholderUri != null && image.placeholderPx != 0) {
             images.cancel(image.placeholderUri, image.placeholderPx, 0, image.placeholderCallback);
         }
         image.requestedPx = 0;
         image.placeholderPx = 0;
+        image.imageSettled = false;
+        image.placeholderSettled = false;
     }
 
     private void imageDone(ImageBox image, Images.Image result, String error) {
         image.requestedPx = 0;
+        image.imageSettled = true;
         int id = image.id;
         if (views.get(id) != image) return;
         if (result != null) {
             // React Native fades in images on Android (300 ms by default).
             image.setImage(result, image.fadeMs < 0 ? 300 : image.fadeMs);
             image.imageShown = true;
+            image.placeholderSettled = true;
             loaded(image, result);
         } else {
             // The placeholder (if any) stays.
@@ -2240,6 +2833,7 @@ final class Mounter {
 
     private void placeholderDone(ImageBox image, Images.Image result) {
         image.placeholderPx = 0;
+        image.placeholderSettled = true;
         if (views.get(image.id) != image || image.imageShown || result == null) return;
         image.setImage(result, 0);
     }
@@ -2268,7 +2862,8 @@ final class Mounter {
         int keyboard = b.getInt(), returnKey = b.getInt(), capitalize = b.getInt();
         boolean autoCorrect = b.getInt() != 0, multiline = b.getInt() != 0;
         int maxLength = b.getInt();
-        boolean editable = b.getInt() != 0, autoFocus = b.getInt() != 0, hasSelection = b.getInt() != 0;
+        boolean editable = b.getInt() != 0, autoFocus = b.getInt() != 0, selectOnFocus = b.getInt() != 0;
+        boolean hasSelection = b.getInt() != 0;
         int selection = b.getInt();
         boolean hasCaret = b.getInt() != 0;
         int caret = b.getInt();
@@ -2277,17 +2872,89 @@ final class Mounter {
         boolean inputRtl = b.getInt() != 0;
         boolean caretHidden = b.getInt() != 0;
         boolean pasteInserts = b.getInt() != 0;
-        boolean scrollbarVisible = b.getInt() != 0, replaced = b.getInt() != 0;
+        int pasteMaxSize = b.getInt();
+        boolean scrollbarVisible = b.getInt() != 0, reportScroll = b.getInt() != 0;
+        String fontFeatures = optString(b, objects);
         if (!(v instanceof InputBox)) return;
+        if (autoFocus && !((InputBox) v).isConfigured()) focusAsked = true;
         ((InputBox) v).pasteInserts = pasteInserts;
-        ((InputBox) v).setScrollbar(scrollbarVisible, replaced);
+        ((InputBox) v).pasteMaxSize = pasteMaxSize;
+        ((InputBox) v).setScrollbar(scrollbarVisible, reportScroll);
         ((InputBox) v).edit.setCursorVisible(!caretHidden);
         ((InputBox) v).setAutofill(autofill);
         ((InputBox) v).edit.setLayoutDirection(inputRtl ? View.LAYOUT_DIRECTION_RTL : View.LAYOUT_DIRECTION_LTR);
         String family = familyIndex >= 0 ? (String) objects[familyIndex] : null;
         ((InputBox) v).configure(size, weight, italic, color, family, spacing, align, placeholder,
                 hasPlaceholderColor, placeholderColor, secure, keyboard, returnKey, capitalize, autoCorrect,
-                multiline, maxLength, editable, autoFocus, hasSelection, selection, hasCaret, caret, submit);
+                multiline, maxLength, editable, autoFocus, selectOnFocus, hasSelection, selection, hasCaret, caret, submit,
+                inputRtl, fontFeatures);
+        // An editor's sink (no caret, no visible text: the editor draws
+        // both) is a point wide. Wrapped there, its text is a character a
+        // line, and each key breaks every line again on the UI thread
+        // (#4999): it keeps a line per paragraph and scrolls sideways.
+        // After `configure`, whose `setSingleLine(false)` turns that off.
+        if (multiline && caretHidden && (color >>> 24) == 0) ((InputBox) v).edit.setHorizontallyScrolling(true);
+    }
+
+    /**
+     * The view removed or deleted in this batch with the text field that has the keyboard inside it, and that
+     * field's window: once detached, the view no longer finds its focus. Settled when the batch ends, never kept
+     * across batches.
+     */
+    private View keyboardLeaving, keyboardWindow;
+    private android.os.IBinder keyboardToken;
+    /** A field asked for the focus in this batch (`focus()`, or a new field's `autoFocus`): the keyboard is its. */
+    private boolean focusAsked;
+
+    private void noteKeyboardLeaving(View v) {
+        View f = v == null ? null : v.findFocus();
+        if (f == null || !f.onCheckIsTextEditor()) return;
+        keyboardLeaving = v;
+        keyboardWindow = f.getRootView();
+        keyboardToken = f.getWindowToken();
+    }
+
+    private void forgetKeyboardLeaving() {
+        keyboardLeaving = null;
+        keyboardWindow = null;
+        keyboardToken = null;
+    }
+
+    /**
+     * The field with the keyboard was removed or deleted in this batch and not put back: the keyboard hides with
+     * it, as when a page or dialog leaves ({@link #hideKeyboardIn}), unless a field takes it: one asked for the
+     * focus in the batch, waits for it, or has it once the batch's own posted focus requests ran.
+     */
+    private void settleKeyboardLeaving() {
+        View window = keyboardWindow;
+        android.os.IBinder token = keyboardToken;
+        boolean asked = focusAsked;
+        focusAsked = false;
+        forgetKeyboardLeaving();
+        if (window == null || asked) return;
+        host.post(() -> {
+            if (pendingFocus.id() != 0) return;
+            View now = window.findFocus();
+            if (now != null && now.onCheckIsTextEditor()) return;
+            InputMethodManager imm = (InputMethodManager) context.getSystemService(Context.INPUT_METHOD_SERVICE);
+            imm.hideSoftInputFromWindow(token, 0);
+            focusWindowRoot(window);
+        });
+    }
+
+    /** Leaves the focus at the root of {@code window}, where the keyboard's field was: the host's or a dialog's. */
+    private void focusWindowRoot(View window) {
+        if (window == host.getRootView()) {
+            host.requestFocus();
+            return;
+        }
+        for (int i = 0; i < modals.size(); i++) {
+            ModalHost modal = modals.valueAt(i);
+            if (modal.window() == window) {
+                modal.focusRoot();
+                return;
+            }
+        }
     }
 
     /**
@@ -2383,15 +3050,23 @@ final class Mounter {
         view.performHapticFeedback(feedback);
     }
 
-    private void command(ByteBuffer b, Object[] objects) {
+    /** Whether {@code inner} is {@code outer} or inside it. */
+    private static boolean within(View inner, View outer) {
+        for (Object at = inner; at instanceof View; at = ((View) at).getParent()) {
+            if (at == outer) return true;
+        }
+        return false;
+    }
+
+    private void command(ByteBuffer b, Object[] objects, long seq) {
         int id = b.getInt(), kind = b.getInt();
         View v = views.get(id);
         switch (kind) {
             case 0:
-                if (v instanceof InputBox) ((InputBox) v).focus();
-                else focusManaged(id);
+                focus(id, v);
                 break;
             case 1:
+                blurPending(id, v);
                 if (v instanceof InputBox) {
                     ((InputBox) v).blur();
                 } else if (v != null && managed(v) && v.isFocused()) {
@@ -2492,7 +3167,17 @@ final class Mounter {
                     texts[i] = (String) objects[b.getInt()];
                     styles[i] = b.getInt();
                 }
-                SystemUi.dialog(this, dialog, title, message, cancelable, sheet, texts, styles);
+                // Its text field: the text, the placeholder, select all, required.
+                String input = null, placeholder = null;
+                boolean selectAll = false, required = false;
+                if (b.getInt() != 0) {
+                    input = (String) objects[b.getInt()];
+                    placeholder = optString(b, objects);
+                    selectAll = b.getInt() != 0;
+                    required = b.getInt() != 0;
+                }
+                SystemUi.dialog(this, dialog, title, message, cancelable, sheet, texts, styles, input, placeholder,
+                        selectAll, required);
                 break;
             }
             case 60:
@@ -2519,7 +3204,7 @@ final class Mounter {
             case 15: clearJsResponder(); break;
             case 16: {
                 int start = b.getInt(), end = b.getInt();
-                if (v instanceof InputBox) ((InputBox) v).select(start, end);
+                if (v instanceof InputBox && !staleValues.contains(id)) ((InputBox) v).select(start, end);
                 break;
             }
             case 49: {
@@ -2545,11 +3230,28 @@ final class Mounter {
             case 50:
                 if (v instanceof InputBox) ((InputBox) v).closeEditMenu();
                 break;
+            case 62: {
+                // ref.clearSelection(): the selection of the selectable view
+                // v is, is in or holds.
+                SelectableView area = selectedArea;
+                if (area != null && v != null && (within(area.view, v) || within(v, area.view))) {
+                    area.clear();
+                }
+                break;
+            }
+            case 69: {
+                // ref.selectAll(): every text of the selectable view v is or is in.
+                SelectableView area = v != null ? selectableViewOf(v) : null;
+                if (area != null) area.selectAll();
+                break;
+            }
             case 21: {
                 String name = string(objects, b.getInt());
                 String json = string(objects, b.getInt());
-                if (v instanceof ComponentBox && ((ComponentBox) v).component != null) {
-                    ((ComponentBox) v).component.command(name, Json.parse(json));
+                if (v instanceof ComponentBox) {
+                    NshComponent c = ((ComponentBox) v).component;
+                    if (c instanceof RustComponent) ((RustComponent) c).step(seq);
+                    else if (c != null) c.command(name, Json.parse(json));
                 }
                 break;
             }
@@ -2651,41 +3353,77 @@ final class Mounter {
                 audio().command(b, objects);
                 break;
             }
-            case 58: {
-                // `encode.rs` `Command::Share`: the request, the title and the
-                // text (each after whether it is there), then the files.
-                Share.Request request = new Share.Request();
-                request.id = b.getInt();
-                boolean hasTitle = b.getInt() != 0;
-                String title = (String) objects[b.getInt()];
-                boolean hasText = b.getInt() != 0;
-                String text = (String) objects[b.getInt()];
-                request.title = hasTitle ? title : null;
-                request.text = hasText ? text : null;
-                request.files = new String[b.getInt()];
-                for (int i = 0; i < request.files.length; i++) request.files[i] = (String) objects[b.getInt()];
-                request.mounter = this;
-                Share.show(context, request);
-                break;
-            }
-            case 59: {
-                // `encode.rs` `Command::AuthSession`: the request, the page, the callback scheme, ephemeral.
-                int request = b.getInt();
-                String url = (String) objects[b.getInt()];
-                String scheme = (String) objects[b.getInt()];
-                boolean ephemeral = b.getInt() != 0;
-                AuthSession.open(context, this, request, url, scheme, ephemeral);
-                break;
-            }
-            case 61:
-                // `encode.rs` `Command::CloseAuthSession`: the request the app closed.
-                AuthSession.close(b.getInt());
-                break;
             case 26: {
                 int request = b.getInt();
                 String url = (String) objects[b.getInt()];
                 boolean opened = SystemUi.openUrl(context, url);
                 eventMap(1, Native.OPEN_URL, new String[] {"id", "opened"}, new Object[] {(double) request, opened});
+                break;
+            }
+            case 67: {
+                // `encode.rs` `Command::ReadClipboardImage`: the request and
+                // whether only `has` is asked. Providers are read off the main
+                // thread; the answer comes back on it.
+                int request = b.getInt();
+                boolean hasOnly = b.getInt() != 0;
+                if (hasOnly) {
+                    eventMap(1, Native.CLIPBOARD, new String[] {"id", "has"},
+                            new Object[] {(double) request, ClipboardReads.hasImage(context)});
+                    break;
+                }
+                new Thread(() -> {
+                    Object[] image = ClipboardReads.readImage(context);
+                    String[] keys;
+                    Object[] values;
+                    if (image == null) {
+                        keys = new String[] {"id", "has"};
+                        values = new Object[] {(double) request, false};
+                    } else if (image[1] == null) {
+                        keys = new String[] {"id", "has", "tooLarge"};
+                        values = new Object[] {(double) request, true, (double) (Integer) image[2]};
+                    } else {
+                        String uri = "data:" + image[0] + ";base64,"
+                                + android.util.Base64.encodeToString((byte[]) image[1], android.util.Base64.NO_WRAP);
+                        keys = new String[] {"id", "has", "uri", "width", "height"};
+                        values = new Object[] {(double) request, true, uri,
+                                (double) (Integer) image[2], (double) (Integer) image[3]};
+                    }
+                    host.post(() -> eventMap(1, Native.CLIPBOARD, keys, values));
+                }, "nsh-clipboard").start();
+                break;
+            }
+            case 66: {
+                // `encode.rs` `Command::ReadClipboardFiles`: the request. The
+                // clip's content URIs are copied into the cache off the main
+                // thread; their `file:` URLs come back on it.
+                int request = b.getInt();
+                new Thread(() -> {
+                    java.util.List<String> paths = ClipboardReads.readFiles(context);
+                    StringBuilder files = new StringBuilder();
+                    for (String path : paths) {
+                        if (files.length() > 0) files.append('\n');
+                        files.append(android.net.Uri.fromFile(new java.io.File(path)));
+                    }
+                    String joined = files.toString();
+                    host.post(() -> eventMap(1, Native.CLIPBOARD, new String[] {"id", "has", "files"},
+                            new Object[] {(double) request, !paths.isEmpty(), joined}));
+                }, "nsh-clipboard").start();
+                break;
+            }
+            case 68: {
+                // `encode.rs` `Command::SetClipboardImage`: the `data:` URI.
+                String uri = (String) objects[b.getInt()];
+                if (!ClipboardReads.writeImage(context, uri)) {
+                    android.util.Log.w("nsh", "Clipboard.writeImage: not a base64 image data: URI; nothing written");
+                }
+                break;
+            }
+            case 63: {
+                // `encode.rs` `Command::OpenAppSettings`: the request.
+                int request = b.getInt();
+                boolean opened = SystemUi.openAppSettings(context);
+                eventMap(1, Native.OPEN_APP_SETTINGS, new String[] {"id", "opened"},
+                        new Object[] {(double) request, opened});
                 break;
             }
             case 23: {
@@ -2717,6 +3455,29 @@ final class Mounter {
             case 17: {
                 String text = (String) objects[b.getInt()];
                 (v != null ? v : host).announceForAccessibility(text);
+                break;
+            }
+            case 70:
+                // ref.commitComposition(): the keyboard's composition ends, committed.
+                if (v instanceof InputBox) ((InputBox) v).commitComposition();
+                break;
+            case 65: {
+                // ref.insertText(text): in place of the input's selection.
+                String text = (String) objects[b.getInt()];
+                if (v instanceof InputBox) ((InputBox) v).insertText(text);
+                break;
+            }
+            case 64: {
+                textLocale = java.util.Locale.forLanguageTag((String) objects[b.getInt()]);
+                // Services keep copies of the nodes: those with state words read them again.
+                android.view.accessibility.AccessibilityManager manager = host.accessibility();
+                // Without a running service there is no copy to refresh.
+                if (manager != null && manager.isEnabled()) {
+                    for (int i = 0; i < a11y.size(); i++) {
+                        View view = views.get(a11y.keyAt(i));
+                        if (view != null) a11y.valueAt(i).wordsChanged(view);
+                    }
+                }
                 break;
             }
             case 48: {
@@ -2765,11 +3526,17 @@ final class Mounter {
                 }
                 String injected = optString(b, objects), before = optString(b, objects), ua = optString(b, objects);
                 boolean scroll = b.getInt() != 0, js = b.getInt() != 0, incognito = b.getInt() != 0;
-                if (v instanceof WebBox) ((WebBox) v).configure(source, injected, before, ua, scroll, js, incognito);
+                boolean zoomable = b.getInt() != 0;
+                String allowOrigin = optString(b, objects), allowNavigation = optString(b, objects);
+                if (v instanceof WebBox) {
+                    ((WebBox) v).configure(source, injected, before, ua, scroll, js, incognito, zoomable, allowOrigin,
+                            allowNavigation);
+                }
                 break;
             }
             case 4: {
                 String source = optString(b, objects);
+                String poster = optString(b, objects);
                 boolean paused = b.getInt() != 0, muted = b.getInt() != 0;
                 float volume = b.getFloat(), rate = b.getFloat();
                 boolean repeat = b.getInt() != 0;
@@ -2778,8 +3545,8 @@ final class Mounter {
                 float interval = b.getFloat();
                 int audioSession = b.getInt();
                 if (v instanceof VideoBox) {
-                    ((VideoBox) v).configure(source, paused, muted, volume, rate, repeat, mode, controls, interval,
-                            audioSession);
+                    ((VideoBox) v).configure(source, poster, paused, muted, volume, rate, repeat, mode, controls,
+                            interval, audioSession);
                 }
                 break;
             }
@@ -2789,6 +3556,9 @@ final class Mounter {
 
     void inputFocused(InputBox input, boolean focused) {
         if (focused) {
+            // As a managed view's focus does (`focusChange`): a request
+            // still waiting for another view would take it from the field.
+            dropPendingFocus();
             this.focused = input;
             host.post(this::revealFocused);
         } else if (this.focused == input) {
@@ -2798,30 +3568,109 @@ final class Mounter {
 
     /** The scroll view padded to clear the keyboard. */
     private int avoided = -1;
+    /**
+     * The scroll view around the focused input of a modal window while the
+     * keyboard is up: it shrinks as the window lays out above the keyboard.
+     */
+    private int shrinking = -1;
+    /**
+     * The keyboard's top edge on the screen, while what it covers in the
+     * surface's window waits for the app's layout ({@link #keyboardSettled}).
+     */
+    private int keyboardTop = Integer.MAX_VALUE;
+    private boolean keyboardSettling;
 
     /**
      * The software keyboard's top edge moved, in screen coordinates
-     * ({@code Integer.MAX_VALUE} when hidden): pads the scroll view around
-     * the focused input so it can clear the keyboard (in the surface or a
-     * modal window).
+     * ({@code Integer.MAX_VALUE} when hidden). The scroll view around the
+     * focused input of the surface gets a bottom padding as high as what the
+     * keyboard covers of it once the app laid out for the keyboard's height:
+     * returns whether to wait for that ({@link #keyboardSettled}). A modal
+     * window lays its content out above the keyboard instead
+     * ({@link ModalHost}), after this: its scroll view gets no padding and
+     * reveals the input once it has shrunk ({@link #scrollShrank}).
      */
-    void keyboard(int screenTop) {
+    boolean keyboard(int screenTop) {
         ScrollBox scroll = focused == null ? null : scrollAround(focused);
         boolean hidden = screenTop == Integer.MAX_VALUE;
         if (avoided >= 0) {
             View previous = views.get(avoided);
             if (previous instanceof ScrollBox && (previous != scroll || hidden)) {
                 ((ScrollBox) previous).setContentPaddingBottom(0);
+                avoided = -1;
             }
-            avoided = -1;
         }
-        if (scroll == null || hidden) return;
+        shrinking = -1;
+        keyboardSettling = false;
+        keyboardTop = screenTop;
+        if (scroll == null || hidden) return false;
+        // Measured now, before the modal window's layout, the padding would
+        // be what the keyboard covers of the content where it was, and it
+        // would stay under the content once that is above the keyboard.
+        if (scroll.getRootView() != host.getRootView()) {
+            shrinking = scroll.id;
+            return false;
+        }
+        // The app may make room for the keyboard itself, in the batch it
+        // answers the keyboard's height with (a page padded by it): measured
+        // before that batch, the padding would be as high as the keyboard and
+        // stay once the scroll view is above it, room for the keyboard twice.
+        keyboardSettling = true;
+        return true;
+    }
+
+    /**
+     * The engine handled the keyboard's move in the surface's window, and the
+     * batch the app answered with, if any, is applied: pads the scroll view
+     * around the focused input by what the keyboard still covers of it where
+     * the app's layout puts it, and reveals the input.
+     */
+    void keyboardSettled() {
+        if (!keyboardSettling) return;
+        keyboardSettling = false;
+        ScrollBox scroll = focused == null ? null : scrollAround(focused);
+        if (scroll == null || scroll.getRootView() != host.getRootView()) return;
         int[] at = new int[2];
         scroll.getLocationOnScreen(at);
-        int covered = Math.max(0, at[1] + scroll.getHeight() - screenTop);
+        int covered = Math.max(0, at[1] + laidOutOffset(scroll) + laidOutHeight(scroll) - keyboardTop);
         scroll.setContentPaddingBottom(covered);
         avoided = scroll.id;
-        host.post(this::revealFocused);
+        revealFocused();
+    }
+
+    /**
+     * How far down the layout animations running now move {@code v} on the
+     * screen by the time they end (its own and its ancestors').
+     */
+    private static int laidOutOffset(View v) {
+        int dy = 0;
+        for (Object p = v; p instanceof View; p = ((View) p).getParent()) {
+            ViewGroup.LayoutParams lp = ((View) p).getLayoutParams();
+            if (lp instanceof Box.Frame && ((Box.Frame) lp).mover != null) {
+                Box.Frame f = (Box.Frame) lp;
+                dy += f.toTop - f.top;
+            }
+        }
+        return dy;
+    }
+
+    /** The height of {@code v} once its layout animation ends: the one the layout gave it. */
+    private static int laidOutHeight(View v) {
+        ViewGroup.LayoutParams lp = v.getLayoutParams();
+        if (lp instanceof Box.Frame && ((Box.Frame) lp).mover != null) {
+            Box.Frame f = (Box.Frame) lp;
+            return f.toBottom - f.toTop;
+        }
+        return v.getHeight();
+    }
+
+    /**
+     * Scroll view {@code scroll} got shorter: the one around the focused
+     * input of a modal window that now lays out above the keyboard keeps the
+     * input in sight.
+     */
+    void scrollShrank(ScrollBox scroll) {
+        if (scroll.id == shrinking && focused != null) host.post(this::revealFocused);
     }
 
     private void revealFocused() {
@@ -2833,7 +3682,9 @@ final class Mounter {
             ValueAnimator a = ValueAnimator.ofFloat(0, 1);
             a.setDuration(keyboardDuration);
             a.setInterpolator(keyboardInterpolator);
-            if (scroll.reveal(focused, margin, a)) {
+            // Where the layout puts the scroll view: it may still be
+            // moving there with the keyboard.
+            if (scroll.reveal(focused, margin, laidOutHeight(scroll) - scroll.getHeight(), a)) {
                 a.start();
                 keyboardAligned(a);
             }
@@ -2895,6 +3746,11 @@ final class Mounter {
     boolean wants(int id, int kind) {
         if (kind >= 64) return (eventsHigh.get(id) & (1L << (kind - 64))) != 0;
         return (events.get(id) & (1L << kind)) != 0;
+    }
+
+    /** Whether {@code id} is a file drop destination: it listens to `onFileDrop` and is enabled. */
+    boolean takesFileDrops(int id) {
+        return wants(id, Native.FILE_DROP) && keyEnabled(id);
     }
 
     /** Whether `id`'s own state lets it hear keys (a disabled view captures and listens to none). */
@@ -2999,17 +3855,171 @@ final class Mounter {
     }
 
     /**
-     * `ref.focus()` on a managed stop: makes it focusable and focuses it.
-     * The request is explicit, so it opts into touch-mode focus as an
-     * explicit `focusable` does; `updateFocusable` keeps that while the
-     * view holds the focus.
+     * A `ref.focus()` whose view is not shown yet (`PendingFocus`: a page
+     * the batch pushes, a page under its transition shader, a dialog's
+     * content before its window shows).
      */
-    void focusManaged(int id) {
+    private final PendingFocus pendingFocus = new PendingFocus();
+    /**
+     * Tries a pending focus again each frame, posted only while a managed
+     * view waits: Choreographer calls it whichever window the view will
+     * show in (the surface's or a dialog's), and nothing runs per frame
+     * when no request waits.
+     */
+    private final android.view.Choreographer.FrameCallback pendingFocusFrame = frameTime -> {
+        retryFocus();
+        int id = pendingFocus.id();
+        if (id != 0 && !(views.get(id) instanceof InputBox)) {
+            android.view.Choreographer.getInstance().postFrameCallback(this.pendingFocusFrame);
+        }
+    };
+
+    /**
+     * What held the focus of the pending view's window outside NSH's own
+     * views when the request was made (`foreignFocus`), so the request
+     * still takes the focus from it, as it would from a shown view.
+     */
+    private View pendingForeign;
+
+    /** `Command::Focus`: the latest request wins over one still waiting. */
+    private void focus(int id, View v) {
+        focusAsked = true;
+        dropPendingFocus();
+        // A field not shown yet waits on its own and reports that wait
+        // (`inputFocusWaits`), so a newer request or a blur ends it.
+        if (v instanceof InputBox) ((InputBox) v).focus();
+        else focusManaged(id);
+    }
+
+    /**
+     * `ref.focus()` on a managed stop: makes it focusable and focuses it,
+     * at once when it is shown, else once it is (`PendingFocus`). The
+     * request is explicit, so it opts into touch-mode focus as an
+     * explicit `focusable` does; `updateFocusable` keeps that while the
+     * view holds the focus. On a shown view that is not a stop it does
+     * nothing; a request dropped without effect (no such view, a view
+     * neither shown nor a stop) logs a warning. Called only by `focus`,
+     * which ends the request before it.
+     */
+    private void focusManaged(int id) {
         View v = views.get(id);
-        if (v == null || !v.isShown() || !focusStop(id)) return;
+        if (v == null) {
+            android.util.Log.w("nsh", "focus(): no view " + id);
+            return;
+        }
+        boolean stop = focusStop(id);
+        if (v.isShown()) {
+            if (stop) takeFocus(v);
+            return;
+        }
+        if (!stop) {
+            android.util.Log.w("nsh", "focus(): view " + id + " is neither shown nor a focus stop"
+                    + " (focusable false, disabled, or no press handler); the request is dropped");
+            return;
+        }
+        pendingFocus.start(id, android.os.SystemClock.uptimeMillis());
+        pendingForeign = foreignFocus(v.getRootView());
+        android.view.Choreographer.getInstance().postFrameCallback(pendingFocusFrame);
+    }
+
+    /** Focuses `v`; whether Android gave it the focus. */
+    private boolean takeFocus(View v) {
         if (!v.isFocusable()) v.setFocusable(true);
         if (!v.isFocusableInTouchMode()) v.setFocusableInTouchMode(true);
-        v.requestFocus();
+        return v.requestFocus();
+    }
+
+    /** Focuses the view a pending request waits for once it is shown; gives the request up after its bound. */
+    private void retryFocus() {
+        int id = pendingFocus.id();
+        View v = views.get(id);
+        // A field waits on its own (`InputBox.focus`).
+        if (id == 0 || v instanceof InputBox) return;
+        switch (pendingFocus.retry(v != null && v.isShown(), android.os.SystemClock.uptimeMillis())) {
+            case PendingFocus.FOCUS: {
+                android.view.Choreographer.getInstance().removeFrameCallback(pendingFocusFrame);
+                View before = pendingForeign;
+                pendingForeign = null;
+                View foreign = foreignFocus(v.getRootView());
+                if (foreign != null && foreign != before) {
+                    // Hosted native content, a web view or the embedding
+                    // app's own view took the focus meanwhile (the user's
+                    // tap or Tab), which `focusChange` does not see: the
+                    // latest focus wins, as a node's would.
+                    break;
+                }
+                // Its props may have changed while it waited.
+                if (!focusStop(id)) {
+                    android.util.Log.w("nsh", "focus(): view " + id
+                            + " stopped being a focus stop before it was shown; the request is dropped");
+                } else if (!takeFocus(v)) {
+                    android.util.Log.w("nsh", "focus(): view " + id + " was shown but did not take the focus");
+                }
+                break;
+            }
+            case PendingFocus.EXPIRED:
+                android.view.Choreographer.getInstance().removeFrameCallback(pendingFocusFrame);
+                pendingForeign = null;
+                android.util.Log.w("nsh", "focus(): view " + id + " was not shown within "
+                        + PendingFocus.TIMEOUT_MS + " ms; the request is dropped");
+                break;
+            default:
+                break;
+        }
+    }
+
+    /**
+     * The view holding `window`'s focus when it is not NSH's own: in
+     * hosted native content (a `WidgetBox`, a web view's included, or a
+     * `ComponentBox`) or one of the embedding app's views. Null when
+     * nothing, the surface, a dialog's root or a node (an input's field
+     * included) holds it.
+     */
+    private View foreignFocus(View window) {
+        View f = window == null ? null : window.findFocus();
+        for (View cur = f; cur != null; ) {
+            if (cur == host || ModalHost.isRoot(cur)) return null;
+            if (cur instanceof WidgetBox || cur instanceof ComponentBox) return f;
+            if (cur instanceof Node) return null;
+            ViewParent parent = cur.getParent();
+            cur = parent instanceof View ? (View) parent : null;
+        }
+        return f;
+    }
+
+    /** Ends a pending focus request, a field's own wait included. */
+    private void dropPendingFocus() {
+        int id = pendingFocus.clear();
+        if (id == 0) return;
+        pendingForeign = null;
+        View v = views.get(id);
+        if (v instanceof InputBox) ((InputBox) v).cancelPendingFocus();
+        else android.view.Choreographer.getInstance().removeFrameCallback(pendingFocusFrame);
+    }
+
+    /**
+     * An input's `focus()` started waiting for its field (`InputBox.focus`,
+     * whoever asked: `ref.focus()`, `autoFocus`): the latest request, so
+     * one still waiting for another view ends.
+     */
+    void inputFocusWaits(InputBox input) {
+        int id = input.nodeId();
+        if (pendingFocus.id() == id) return;
+        dropPendingFocus();
+        pendingFocus.start(id, android.os.SystemClock.uptimeMillis());
+    }
+
+    /** An input's wait for its field ended, met or not (`InputBox.cancelPendingFocus`). */
+    void inputFocusWaitEnded(InputBox input) {
+        if (pendingFocus.id() == input.nodeId()) pendingFocus.clear();
+    }
+
+    /** `Command::Blur` of `id` (`v`): ends a pending focus of it, of a view it holds, or of any view (`Keyboard.dismiss()`). */
+    private void blurPending(int id, View v) {
+        int waiting = pendingFocus.id();
+        if (PendingFocus.blurs(id, waiting, v != null && waiting != 0 && holds(v, views.get(waiting)))) {
+            dropPendingFocus();
+        }
     }
 
     /**
@@ -3118,7 +4128,7 @@ final class Mounter {
      */
     boolean keyCaptured(int focused, int window, android.view.KeyEvent e) {
         int key = KeyCaptures.eventKey(e.getKeyCode(), e.getUnicodeChar(0));
-        int modifiers = KeyCaptures.modifiers(e.getMetaState());
+        int modifiers = KeyCaptures.eventModifiers(e.getKeyCode(), e.getUnicodeChar(0), e.getMetaState());
         boolean system = e.isSystem();
         int id = focused;
         while (id > 0) {
@@ -3159,16 +4169,37 @@ final class Mounter {
         }
         index = TabOrder.next(index, stops.size(), forward);
         if (index < 0) return false;
-        View next = stops.get(index);
+        return keyFocus(stops.get(index));
+    }
+
+    /**
+     * An arrow key while the window's own root holds the focus
+     * ({@link ArrowEntry}): the first stop in `windowRoot` that is on
+     * screen in the window, or its first stop when none is; false when it
+     * has none.
+     */
+    boolean enterFocus(View windowRoot) {
+        java.util.ArrayList<View> stops = new java.util.ArrayList<>();
+        collectFocusStops(windowRoot, stops);
+        android.graphics.Rect window = new android.graphics.Rect();
+        android.graphics.Rect rect = new android.graphics.Rect();
+        boolean shown = windowRoot.getGlobalVisibleRect(window);
+        int index = ArrowEntry.stop(stops.size(), i -> shown
+                && stops.get(i).getGlobalVisibleRect(rect) && android.graphics.Rect.intersects(window, rect));
+        return index >= 0 && keyFocus(stops.get(index));
+    }
+
+    /** Focuses the stop `moveFocus` or `enterFocus` picked, as a key does. */
+    private boolean keyFocus(View next) {
         if (next instanceof InputBox) {
             ((InputBox) next).focus();
             return true;
         }
-        // A Tab is a keyboard transition: leave touch mode as a hardware
-        // key does, so a default pressable (not focusable in touch mode)
-        // takes the focus from a real or a synthetic Tab alike. The
-        // enclosing scroll view still reveals the stop (ScrollView's
-        // requestChildFocus), as for any keyboard focus.
+        // A Tab (or an arrow into the app) is a keyboard transition: leave
+        // touch mode as a hardware key does, so a default pressable (not
+        // focusable in touch mode) takes the focus from a real or a
+        // synthetic key alike. The enclosing scroll view still reveals the
+        // stop (ScrollView's requestChildFocus), as for any keyboard focus.
         return next.requestFocusFromTouch();
     }
 
@@ -3218,7 +4249,8 @@ final class Mounter {
     }
 
     boolean hasPan(int id) {
-        return Native.hasPan(handle(), id);
+        long handle = handle();
+        return handle != 0 && Native.hasPan(handle, id);
     }
 
     /** `panActivation`s, by view. */
@@ -3238,11 +4270,17 @@ final class Mounter {
     }
 
     /** See {@link Native#touch}. */
-    void touches(int phase, int[] ids, int[] targets, int[] pathLengths, int[] paths, float[] coords, boolean[] changed, long time, int activated) {
-        Native.touch(handle(), phase, ids, targets, pathLengths, paths, coords, changed, time, activated);
+    void touches(int phase, int[] ids, int[] targets, int[] pathLengths, int[] paths, float[] coords, double[] samples,
+            boolean[] changed, long time, int activated) {
+        long handle = handle();
+        if (handle == 0) return;
+        Native.touch(handle, phase, ids, targets, pathLengths, paths, coords, samples, changed, time, activated);
     }
 
-    /** `panActivation` of view {@code id} (points: active x, y, fail x, y; NaN: none), or null. */
+    /**
+     * `panActivation` of view {@code id}, or null: points (active x, y, fail x, y; NaN: none), then the way it
+     * activates in (0 left, 1 right, 2 up, 3 down; -1 any) and its edge (0 left, 1 right, 2 top, 3 bottom; -1 none).
+     */
     float[] panActivation(int id) {
         return panActivations.get(id);
     }
@@ -3298,12 +4336,14 @@ final class Mounter {
     void press(int id, int kind, View v, PressAt at) {
         if (kind == Native.LONG_PRESS) longPressed = true;
         if (kind == Native.PRESS && tapScroll != null) return;
+        long handle = handle();
+        if (handle == 0) return;
         // The surface, or the window of the modal the view is in.
         View root = v.getRootView() == host.getRootView() ? host : v.getRootView();
         int[] rootAt = new int[2];
         root.getLocationOnScreen(rootAt);
         float d = density;
-        Native.press(handle(), id, kind, at.x / d, at.y / d,
+        Native.press(handle, id, kind, at.x / d, at.y / d,
                 (at.rawX - rootAt[0]) / d, (at.rawY - rootAt[1]) / d, modifiers(at.meta), 1);
     }
 
@@ -3323,8 +4363,18 @@ final class Mounter {
     }
 
     /** An event with an object payload. */
-    void paste(int id, String text, byte[][] images, String[] uris) {
-        Native.paste(handle(), id, text, images, uris);
+    void paste(int id, String text, java.util.List<Picker.Opened> images, int maxBytes, String[] uris) {
+        long handle = handle();
+        if (handle == 0) return;
+        Picker.Handles h = new Picker.Handles(images);
+        Native.paste(handle, id, text, h.names, h.types, h.fds, h.offsets, h.lengths, maxBytes, uris);
+    }
+
+    /** A file drag's enter or drop for {@code id} ({@link FileDrops}); a drop's point in the surface's pixels. */
+    void fileDrop(int id, int kind, String[] uris, float x, float y) {
+        long handle = handle();
+        if (handle == 0) return;
+        Native.fileDrop(handle, id, kind, uris, x / density, y / density);
     }
 
     /**
@@ -3390,11 +4440,21 @@ final class Mounter {
         outputs(Native.scrollEnded(handle, id));
     }
 
-    void pan(int id, int state, float tx, float ty, float vx, float vy) {
+    /**
+     * The pan of {@code id} (view {@code v}) moved ({@code state}: 0 began, 1 moved, 2 ended, 3 cancelled), the
+     * finger having gone down at the screen point ({@code downRawX}, {@code downRawY}) px: its origin in the view's
+     * root view, as presses report theirs.
+     */
+    void pan(int id, int state, float tx, float ty, float vx, float vy, View v, float downRawX, float downRawY) {
         if (state == 0) for (TouchTracker t : touchTrackers) t.cancelFeedback();
         long handle = handle();
         if (handle == 0) return;
-        outputs(Native.pan(handle, id, state, tx, ty, vx, vy));
+        // The surface, or the window of the modal the view is in.
+        View root = v.getRootView() == host.getRootView() ? host : v.getRootView();
+        int[] rootAt = new int[2];
+        root.getLocationOnScreen(rootAt);
+        float d = density;
+        outputs(Native.pan(handle, id, state, tx, ty, vx, vy, (downRawX - rootAt[0]) / d, (downRawY - rootAt[1]) / d));
     }
 
     void transformGesture(int id, boolean rotation, int state, float amount, float velocity) {

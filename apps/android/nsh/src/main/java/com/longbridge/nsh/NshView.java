@@ -28,8 +28,6 @@ import android.widget.TextView;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.InputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
 import java.nio.charset.StandardCharsets;
 
 /**
@@ -126,7 +124,10 @@ public class NshView extends FrameLayout {
      * unaffected. A
      * view with no raw listener and no capture leaves the key to Android; Tab and Shift+Tab then
      * move the focus between managed stops and inputs, yielding to Android at the first and last
-     * stop.
+     * stop, and while this view itself holds the focus (at launch, on the first key after a tap)
+     * an unmodified arrow key that Android has nowhere outside the app to take (an embedding host's
+     * view in its direction, a host scroll view) moves it to the first stop on screen
+     * ({@link ArrowEntry}).
      */
     @Override
     public boolean dispatchKeyEvent(android.view.KeyEvent e) {
@@ -145,9 +146,12 @@ public class NshView extends FrameLayout {
     @Override
     public void onWindowFocusChanged(boolean hasWindowFocus) {
         super.onWindowFocusChanged(hasWindowFocus);
+        if (hasWindowFocus) cancelUnfocusedReport();
+        AppFocus.FOCUS.set(this, hasWindowFocus);
         if (!hasWindowFocus) {
             // The releases of the keys held may never come.
             keys.focusLost();
+            backKeyDown = false;
             if (handle != 0) Native.keyReset(handle);
         } else {
             focusForKeyboard();
@@ -197,11 +201,17 @@ public class NshView extends FrameLayout {
         super(context);
         density = getResources().getDisplayMetrics().density;
         TextLayouts.cacheDir = context.getCacheDir();
-        mounter = new Mounter(this, new Images(this::readAsset));
+        // Rust code's permission requests ask through the activity in front.
+        Permissions.track(context);
+        // What is kept only to draw faster goes under memory pressure and in the background.
+        Caches.watch(context);
+        mounter = new Mounter(this, new Images(this::readAsset, getContext().getContentResolver()));
         root = mounter.root;
         addView(root, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
         touches = new TouchTracker(mounter, this);
         mounter.touchTrackers.add(touches);
+        // Files dragged in from other apps (`onFileDrop`).
+        setOnDragListener(new FileDrops(mounter, this));
         keys = new KeyDispatch(mounter, root, 1);
         setClipChildren(false);
         // Holds focus when no input does (see InputBox.blur).
@@ -229,6 +239,12 @@ public class NshView extends FrameLayout {
         // ... and the images they download in <cacheDir>/<app id>/images: nsh
         // in the cache directory.
         handle = Native.create(this, density, trace, dataDir.getPath(), cacheDir.getPath());
+        String[] rustComponents = Native.componentNames(handle);
+        if (rustComponents != null) {
+            for (String name : rustComponents) {
+                mounter.components.put(name, c -> new RustComponent(this, handle, c, name));
+            }
+        }
     }
 
     /**
@@ -266,6 +282,19 @@ public class NshView extends FrameLayout {
      */
     public void setLimits(int memoryMb, int stackKb, int loadMs, int callMs, int maxNodes) {
         Native.setLimits(handle, memoryMb, stackKb, loadMs, callMs, maxNodes);
+    }
+
+    /**
+     * Whether scroll views make the views of their content only near their
+     * viewport (true, the default), or all of it (false). Turned off, what is
+     * not made yet is made in the next frames, e.g. to draw a whole scroll
+     * view into a bitmap (a long screenshot); turned on again, what is far
+     * away is given up. Applies to the running app and the apps loaded next.
+     *
+     * @param enabled true to make content near the viewport only
+     */
+    public void setContentCulling(boolean enabled) {
+        Native.setContentCulling(handle, enabled);
     }
 
     /** Runs the apps loaded from now on as apps on their own, without limits (nsh's own activities). */
@@ -522,6 +551,7 @@ public class NshView extends FrameLayout {
             return;
         }
         mounter.components.put(name, factory);
+        if (handle != 0) Native.componentJavaRegistered(handle, name);
     }
 
     /** Hears a scroll view the host watches ({@link #watchScroll}) come and go, on the UI thread. */
@@ -589,6 +619,20 @@ public class NshView extends FrameLayout {
         }
     }
 
+    /** A component's event ({@link NshComponentContext#emit}): any thread, serialized with destroy as {@link #send}. */
+    void componentEvent(int id, String event, String json) {
+        synchronized (hostLock) {
+            if (handle != 0) Native.componentEvent(handle, id, event, json);
+        }
+    }
+
+    /** A component's own size ({@link NshComponentContext#setSize}): any thread, as {@link #componentEvent}. */
+    void componentSize(int id, float width, float height) {
+        synchronized (hostLock) {
+            if (handle != 0) Native.componentSize(handle, id, width, height);
+        }
+    }
+
     /**
      * Handles the app's calls ({@code await host.call(name, data)}) and posts
      * ({@code host.post(name, data)}) of {@code name} on the UI thread,
@@ -622,7 +666,9 @@ public class NshView extends FrameLayout {
     /**
      * Reports the notification press {@code intent} carries to the app, if it does. The activity showing this view
      * calls it from {@code onCreate} and {@code onNewIntent}, with {@code Notifications} of {@code nsh}: a press opens
-     * the app's launcher activity.
+     * the app's launcher activity. An intent with extras that a notification NSH did not show (a push service's SDK's)
+     * may have opened goes to the handler Rust code sets with {@code nsh::notifications::set_foreign_handler} instead,
+     * once per intent. UI thread.
      *
      * @param intent the activity's intent
      */
@@ -712,9 +758,47 @@ public class NshView extends FrameLayout {
         // A send already in JNI finished before the handle was taken.
         // Joining the engine needs no Java lock.
         if (taken != 0) Native.destroy(taken);
+        mounter.closeModals();
         mounter.destroyComponents();
         mounter.cancelAnimations();
         endShaders();
+    }
+
+    // --- Moving to the activity made again -----------------------------------------
+
+    /**
+     * Whether the view can move to another activity ({@link #leaveActivity}): it was made with a
+     * {@link android.content.MutableContextWrapper} of its activity, which it and its views keep as their context.
+     */
+    boolean canMove() {
+        return handle != 0 && getContext() instanceof android.content.MutableContextWrapper;
+    }
+
+    /**
+     * Its activity goes, and the system makes it again at once, for a configuration change it does not hand to the
+     * running one (an overlay changing its resources, such as the navigation mode or the wallpaper's colors). The app
+     * keeps running: this takes the view and the windows it shows over the activity (its dialogs, alerts and menus)
+     * off it, the views as they are, and {@link #enterActivity} shows them in the new one. Only where
+     * {@link #canMove}.
+     */
+    void leaveActivity() {
+        mounter.leaveWindows();
+        android.view.ViewParent parent = getParent();
+        if (parent instanceof android.view.ViewGroup) ((android.view.ViewGroup) parent).removeView(this);
+    }
+
+    /**
+     * Shows the view, taken off the activity it was in ({@link #leaveActivity}), as the content of {@code activity},
+     * the one made again, with the windows it showed; the views and their focus are as they were, and the app hears
+     * the new activity's environment (its insets, appearance and density).
+     */
+    void enterActivity(Activity activity) {
+        ((android.content.MutableContextWrapper) getContext()).setBaseContext(activity);
+        activity.setContentView(this);
+        // What changed reaches the views as Android hands a change to a running activity's: its own density here
+        // (onConfigurationChanged), the rest of the environment with the new window's insets.
+        dispatchConfigurationChanged(getResources().getConfiguration());
+        mounter.enterWindows();
     }
 
     /**
@@ -771,10 +855,24 @@ public class NshView extends FrameLayout {
 
     private float keyboard;
     /**
-     * Whether the app is in use (`lifecycle()`): its activity's state, 0 resumed (active), 1 paused or started
-     * again (inactive: visible without the focus), 2 stopped (background). Active until the activity says otherwise.
+     * The keyboard height a modal reported, in pixels, or 0 when none holds it. A dialog is its own window: the
+     * activity's insets never see the keyboard that window raised, so the modal reports it and this stands in for
+     * the activity's until the dialog closes.
+     */
+    private float modalKeyboard;
+    /**
+     * Whether the app is in use (`lifecycle()`): 0 active, 1 inactive (visible without the focus), 2 background. Its
+     * activity's state ({@link #activityLifecycle}), inactive too while none of the app's windows has the focus
+     * ({@link WindowFocus}): the notification shade or a system dialog over a resumed activity.
      */
     private int lifecycle;
+    /**
+     * The activity's state: 0 resumed, 1 paused or started again, 2 stopped. Resumed until the activity says
+     * otherwise.
+     */
+    private int activityLifecycle;
+    /** The app's windows gained or lost the focus. */
+    private final Runnable appFocusChanged = this::updateLifecycle;
     /** How long the keyboard's last move took (ms; `keyboardFrame().duration`). */
     long keyboardDuration = 250;
     /** The host app's locale and text size ({@link #setLocale}, {@link #setFontScale}). */
@@ -800,7 +898,9 @@ public class NshView extends FrameLayout {
             density = d;
             mounter.setDensity(d);
         }
-        publishEnvironment(getRootWindowInsets());
+        // Out of a window ({@link #enterActivity} before its window comes) the view has no insets: they and the rest
+        // of the environment go out as the window applies them.
+        if (isAttachedToWindow()) publishEnvironment(getRootWindowInsets());
         int w = getWidth(), h = getHeight();
         if (rescaled && handle != 0 && w > 0 && h > 0) Native.resize(handle, w / density, h / density);
     }
@@ -820,11 +920,22 @@ public class NshView extends FrameLayout {
             && (window.getAttributes().softInputMode & WindowManager.LayoutParams.SOFT_INPUT_MASK_ADJUST) == WindowManager.LayoutParams.SOFT_INPUT_ADJUST_PAN;
     }
 
+    /** Attached to a window and not laid out in it yet ({@link #onLayout}). */
+    private boolean firstLayoutInWindow;
+
+    /** An animated frame's report goes no further ({@link Mounter#animating}): the root box's. */
+    @Override
+    public void notifySubtreeAccessibilityStateChanged(View child, View source, int changeType) {
+        if (mounter == null || !mounter.holdsReport(source)) super.notifySubtreeAccessibilityStateChanged(child, source, changeType);
+    }
+
     @Override
     protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
         super.onLayout(changed, left, top, right, bottom);
-        // Insets depend on where the view sits in the window.
-        if (changed) publishEnvironment(getRootWindowInsets());
+        // Insets depend on where the view sits in the window: in a window it was attached to since, it may sit where
+        // it sat in the one before, unchanged, while the insets came before the window's first layout.
+        if (changed || firstLayoutInWindow) publishEnvironment(getRootWindowInsets());
+        firstLayoutInWindow = false;
     }
 
     /**
@@ -836,41 +947,34 @@ public class NshView extends FrameLayout {
         if (handle == 0) return;
         float top = 0, right = 0, bottom = 0, left = 0, ime = 0;
         if (insets != null) {
-            int barsTop, barsRight, barsBottom, barsLeft, keyboardBottom = 0;
-            if (Build.VERSION.SDK_INT >= 30) {
-                android.graphics.Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-                barsTop = bars.top;
-                barsRight = bars.right;
-                barsBottom = bars.bottom;
-                barsLeft = bars.left;
-                keyboardBottom = insets.getInsets(WindowInsets.Type.ime()).bottom;
-            } else {
-                barsTop = insets.getSystemWindowInsetTop();
-                barsRight = insets.getSystemWindowInsetRight();
-                barsBottom = insets.getSystemWindowInsetBottom();
-                barsLeft = insets.getSystemWindowInsetLeft();
-            }
-            View window = getRootView();
-            int[] at = new int[2];
-            getLocationInWindow(at);
-            int gapLeft = at[0], gapTop = at[1];
-            int gapRight = window.getWidth() - at[0] - getWidth();
-            int gapBottom = window.getHeight() - at[1] - getHeight();
-            top = Math.max(0, barsTop - gapTop);
-            right = Math.max(0, barsRight - gapRight);
-            bottom = Math.max(0, barsBottom - gapBottom);
-            left = Math.max(0, barsLeft - gapLeft);
+            int[] bars = SafeInsets.from(insets);
+            int keyboardBottom = Build.VERSION.SDK_INT >= 30
+                    ? insets.getInsets(WindowInsets.Type.ime()).bottom
+                    : 0;
+            int[] gaps = gaps();
+            int gapLeft = gaps[0], gapTop = gaps[1], gapRight = gaps[2], gapBottom = gaps[3];
+            top = Math.max(0, bars[0] - gapTop);
+            right = Math.max(0, bars[1] - gapRight);
+            bottom = Math.max(0, bars[2] - gapBottom);
+            left = Math.max(0, bars[3] - gapLeft);
             // How far the keyboard reaches into the view (like UIKit: the
             // bottom safe area under it included).
             ime = Math.min(getHeight(), Math.max(0, keyboardBottom - gapBottom));
         }
-        if (ime != keyboard) {
+        // A modal holding the keyboard owns the inset: this window's own ime is
+        // zero while a dialog has the focus, and reporting that would take the
+        // app's fields back under the keys.
+        boolean settle = false;
+        if (modalKeyboard == 0 && ime != keyboard) {
             keyboard = ime;
-            // Nothing to do when the system pans the window instead.
-            int[] at = new int[2];
+            // Nothing to do when the app asked the system to pan the window instead. The keyboard's top on the
+            // screen comes from the view's top without the window's pan ({@link WindowGaps}): the pan moves the
+            // views, not the keyboard.
+            int[] at = new int[2], rootAt = new int[2];
             getLocationOnScreen(at);
-            mounter.keyboard(ime > 0 && !systemPans()
-                    ? at[1] + getHeight() - Math.round(ime) : Integer.MAX_VALUE);
+            getRootView().getLocationInWindow(rootAt);
+            settle = mounter.keyboard(ime > 0 && !systemPans()
+                    ? at[1] - rootAt[1] + getHeight() - Math.round(ime) : Integer.MAX_VALUE);
         }
         // The host's own floating UI (setAdditionalSafeAreaInsets), on top of
         // the system bars'; the keyboard keeps measuring from the view's edge.
@@ -884,8 +988,9 @@ public class NshView extends FrameLayout {
         safe = new float[] {top / density, right / density, bottom / density, left / density};
         java.util.Locale locale = hostLocale != null ? hostLocale : java.util.Locale.getDefault();
         float fontScale = hostFontScale > 0 && !Float.isInfinite(hostFontScale) ? hostFontScale : c.fontScale;
+        float reported = modalKeyboard > 0 ? modalKeyboard : ime;
         Native.environment(handle, new float[] {
-            top / density, right / density, bottom / density, left / density, ime / density, (float) keyboardDuration, fontScale,
+            top / density, right / density, bottom / density, left / density, reported / density, (float) keyboardDuration, fontScale,
             android.text.TextUtils.getLayoutDirectionFromLocale(java.util.Locale.getDefault()) == LAYOUT_DIRECTION_RTL ? 1 : 0,
             // "Remove animations" sets the animator scale to 0.
             android.provider.Settings.Global.getFloat(getContext().getContentResolver(),
@@ -898,6 +1003,8 @@ public class NshView extends FrameLayout {
             lifecycle,
             // 24-hour time: the user's setting, else the locale's.
             android.text.format.DateFormat.is24HourFormat(getContext()) ? 1 : 0,
+            // `network()`: the process's default network.
+            network.kind, network.expensive ? 1 : 0, network.constrained ? 1 : 0,
         }, dark, locale.toLanguageTag(), timeZone,
                 // The user's list (an app's own language first, Android 13's
                 // per-app language included), after the embedding app's own.
@@ -906,9 +1013,24 @@ public class NshView extends FrameLayout {
                 // 14 keeps the first day of the week and the temperature unit
                 // in its extension.
                 java.util.Locale.getDefault(java.util.Locale.Category.FORMAT).toLanguageTag());
+        // What the keyboard covers is measured once the app answered its height.
+        if (settle) Native.settleKeyboard(handle);
         // Screens report their own insets only when their options change, so
         // a page already shown would keep the old safe area.
         if (!java.util.Arrays.equals(previous, safe)) mounter.reportAllScreenInsets();
+    }
+
+    /**
+     * A modal window's keyboard height, in pixels (0 when its keyboard went away).
+     *
+     * A dialog owns its own window and its own insets, so the activity never learns about the keyboard that window
+     * raised. The modal reports it here, and the environment carries it while the dialog is up; {@link
+     * #keyboardFromModal}(0) hands the inset back to the activity.
+     */
+    void keyboardFromModal(int px) {
+        if (modalKeyboard == px) return;
+        modalKeyboard = px;
+        publishEnvironment(getRootWindowInsets());
     }
 
     /** The system's time zone's ID (`localeSettings()`'s `timeZone`). */
@@ -931,10 +1053,68 @@ public class NshView extends FrameLayout {
         }
     };
 
+    /** The device's default network (`network()`), the process's. */
+    private final NetworkState network = NetworkState.of(getContext());
+
+    /** The default network changed (`network()`). */
+    void networkChanged() {
+        publishEnvironment(getRootWindowInsets());
+    }
+
     /** The view's activity reported `state` (`lifecycle()`'s values). */
     private void activityState(Activity activity, int state) {
-        if (activity != activity(getContext()) || state == lifecycle) return;
-        lifecycle = state;
+        if (activity != activity(getContext())) return;
+        activityLifecycle = state;
+        if (state != 2 && jsFrameHeld) {
+            jsFrameHeld = false;
+            Choreographer.getInstance().postFrameCallback(jsFrame);
+        }
+        updateLifecycle();
+    }
+
+    /** How long after its first draw a window that opens takes the focus, at most (ms). */
+    private static final long FIRST_FOCUS_MS = 1000;
+
+    /**
+     * Attached to a window without the focus: a window that opens takes it as it first draws, so the view says it
+     * has none only if it still has none a while after that (the notification shade was open as an embedding app
+     * attached it).
+     */
+    private void reportUnfocusedAfterDraw() {
+        cancelUnfocusedReport();
+        firstDraw = () -> {
+            cancelUnfocusedReport();
+            postDelayed(unfocused, FIRST_FOCUS_MS);
+            return true;
+        };
+        getViewTreeObserver().addOnPreDrawListener(firstDraw);
+    }
+
+    /** Waits for the first draw ({@link #reportUnfocusedAfterDraw}). */
+    private android.view.ViewTreeObserver.OnPreDrawListener firstDraw;
+
+    /** The window still has no focus a while after its first draw. */
+    private final Runnable unfocused = () -> {
+        if (isAttachedToWindow() && !hasWindowFocus()) AppFocus.FOCUS.set(this, false);
+    };
+
+    /** Forgets {@link #reportUnfocusedAfterDraw}: the focus came, or the view leaves its window. */
+    private void cancelUnfocusedReport() {
+        if (firstDraw != null) {
+            android.view.ViewTreeObserver observer = getViewTreeObserver();
+            if (observer.isAlive()) observer.removeOnPreDrawListener(firstDraw);
+            firstDraw = null;
+        }
+        removeCallbacks(unfocused);
+    }
+
+    /** `lifecycle()` from the activity's state and the app's windows' focus. */
+    private void updateLifecycle() {
+        int next = WindowFocus.lifecycle(activityLifecycle, AppFocus.FOCUS.has());
+        if (next == lifecycle) return;
+        lifecycle = next;
+        // Out of the background: the next stay there trims the caches again.
+        if (next != 2) Caches.shown();
         publishEnvironment(getRootWindowInsets());
     }
 
@@ -975,8 +1155,15 @@ public class NshView extends FrameLayout {
         @Override public void onActivityDestroyed(Activity a) { states.remove(a); }
     }
 
-    private android.view.accessibility.AccessibilityManager accessibility() {
-        return (android.view.accessibility.AccessibilityManager) getContext().getSystemService(Context.ACCESSIBILITY_SERVICE);
+    private android.view.accessibility.AccessibilityManager accessibilityManager;
+
+    /** The accessibility manager, looked up once (`A11y.changed` asks it on every update). */
+    android.view.accessibility.AccessibilityManager accessibility() {
+        if (accessibilityManager == null) {
+            accessibilityManager = (android.view.accessibility.AccessibilityManager)
+                    getContext().getSystemService(Context.ACCESSIBILITY_SERVICE);
+        }
+        return accessibilityManager;
     }
 
     /** TalkBack turning on or off: `screenReaderEnabled()`. */
@@ -1008,7 +1195,11 @@ public class NshView extends FrameLayout {
     // --- Back button -------------------------------------------------------------
 
     private Object backCallback;
-    private boolean backRegistered;
+    /**
+     * The window's dispatcher the callback is registered with, while it is: the view may move to another window
+     * (an embedding host's, or the activity made again for a configuration change), whose dispatcher is another.
+     */
+    private Object backDispatcher;
     private boolean exiting;
 
     /** The mounter, for the test agent ({@link TestAgent}). */
@@ -1024,14 +1215,27 @@ public class NshView extends FrameLayout {
      * {@code android:enableOnBackInvokedCallback="true"}), else as the back
      * key, which it takes before the activity's {@code onBackPressed} (and
      * so before AndroidX's {@code OnBackPressedDispatcher}). Hosts that see
-     * the press first in another way may forward it here, falling back to
-     * their own handling when it returns false.
+     * the press first in another way may forward it here when it goes back
+     * (on its release: {@code onBackPressed}, {@code onBackInvoked}), never
+     * from a key-down handler, as this reports Back's release to the app's
+     * raw keys first; they fall back to their own handling when it returns
+     * false.
      *
      * @return whether the app handled the press
      */
     public boolean handleBack() {
+        // With the callback in effect the window turns Back's key-up into
+        // this call: the focused view hears the release here, before the
+        // press goes back (`KeyDispatch` reports it once, whichever way it
+        // comes; a press that did not come as a key reports nothing).
+        keys.releaseBack(android.os.SystemClock.uptimeMillis());
         if (exiting || handle == 0) return false;
         return mounter.handleBack();
+    }
+
+    /** {@code onBackCancelled}: a held Back's release is cancelled, without going back. */
+    void backCancelled() {
+        keys.cancelBack();
     }
 
     /** The back key's press went to the app (its release does too). */
@@ -1042,18 +1246,28 @@ public class NshView extends FrameLayout {
      * {@code OnBackInvokedCallback} in effect: no view on the focus path took
      * it, and the activity is next ({@code onBackPressed}). The app takes it
      * while it wants back presses; with the callback in effect the window
-     * never sends the key, so a press is never handled twice.
+     * sends the release as the callback, and at most a cancelled key-up
+     * after it (Android 15 QPR1 to 16), so a press is never handled twice.
+     *
+     * <p>Once this listener took the down, the window hands it the press's
+     * repeats and release before any view ({@code ViewRootImpl}'s
+     * {@code UnhandledKeyManager}): the focus path, and so the raw
+     * {@code onKeyUp}, never sees them, and they go to {@code KeyDispatch}
+     * from here, the release before the press goes back.
      */
     private boolean onBackKey(android.view.KeyEvent e) {
         if (e.getKeyCode() != android.view.KeyEvent.KEYCODE_BACK) return false;
         if (e.getAction() == android.view.KeyEvent.ACTION_DOWN) {
             if (e.getRepeatCount() == 0) {
                 backKeyDown = !exiting && handle != 0 && isShown() && mounter.wantsBack();
+            } else if (backKeyDown) {
+                keys.backKey(e);
             }
             return backKeyDown;
         }
         if (e.getAction() != android.view.KeyEvent.ACTION_UP || !backKeyDown) return false;
         backKeyDown = false;
+        keys.backKey(e);
         if (!e.isCanceled()) handleBack();
         return true;
     }
@@ -1061,22 +1275,31 @@ public class NshView extends FrameLayout {
     /** Whether the app wants back presses (registers the callback). */
     void setBackHandling(boolean wanted) {
         if (Build.VERSION.SDK_INT < 33) return;
+        if (!wanted) {
+            releaseBackCallback();
+            return;
+        }
+        if (backDispatcher != null) return;
         android.window.OnBackInvokedDispatcher dispatcher = findOnBackInvokedDispatcher();
         if (dispatcher == null) return;
         if (backCallback == null) backCallback = BackCallbacks.create(this, mounter);
-        android.window.OnBackInvokedCallback callback = (android.window.OnBackInvokedCallback) backCallback;
-        if (wanted && !backRegistered) {
-            dispatcher.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, callback);
-            backRegistered = true;
-        } else if (!wanted && backRegistered) {
-            dispatcher.unregisterOnBackInvokedCallback(callback);
-            backRegistered = false;
-        }
+        dispatcher.registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT,
+                (android.window.OnBackInvokedCallback) backCallback);
+        backDispatcher = dispatcher;
+    }
+
+    /** Takes the callback back from the dispatcher it is registered with, if it is. */
+    private void releaseBackCallback() {
+        if (Build.VERSION.SDK_INT < 33 || backDispatcher == null) return;
+        ((android.window.OnBackInvokedDispatcher) backDispatcher)
+                .unregisterOnBackInvokedCallback((android.window.OnBackInvokedCallback) backCallback);
+        backDispatcher = null;
     }
 
     @Override
     protected void onAttachedToWindow() {
         super.onAttachedToWindow();
+        firstLayoutInWindow = true;
         getViewTreeObserver().addOnTouchModeChangeListener(keyboardFocus);
         accessibility().addTouchExplorationStateChangeListener(screenReader);
         Activity activity = activity(getContext());
@@ -1087,6 +1310,16 @@ public class NshView extends FrameLayout {
             Integer state = lifecycles.state(activity);
             if (state != null) activityState(activity, state);
         }
+        AppFocus.FOCUS.listen(appFocusChanged);
+        if (hasWindowFocus()) {
+            AppFocus.FOCUS.set(this, true);
+        } else {
+            reportUnfocusedAfterDraw();
+        }
+        updateLifecycle();
+        // The route's changes, while attached (`network()`); the insets
+        // applied next report the route as it is now.
+        network.views.add(this);
         // The zone may have changed while the view was detached. The
         // broadcasts are the system's alone: no export flag is needed.
         timeZone = java.util.TimeZone.getDefault().getID();
@@ -1103,11 +1336,19 @@ public class NshView extends FrameLayout {
     @Override
     protected void onDetachedFromWindow() {
         getViewTreeObserver().removeOnTouchModeChangeListener(keyboardFocus);
+        // While the window's observer is still the view's.
+        cancelUnfocusedReport();
         super.onDetachedFromWindow();
         keys.focusLost();
+        backKeyDown = false;
         if (handle != 0) Native.keyReset(handle);
+        // The window it goes back with, if any, has another dispatcher: attached again, the view registers there.
+        releaseBackCallback();
         accessibility().removeTouchExplorationStateChangeListener(screenReader);
         if (Lifecycles.registered != null) Lifecycles.registered.views.remove(this);
+        AppFocus.FOCUS.unlisten(appFocusChanged);
+        AppFocus.FOCUS.set(this, false);
+        network.views.remove(this);
         getContext().unregisterReceiver(timeChanged);
     }
 
@@ -1135,24 +1376,79 @@ public class NshView extends FrameLayout {
     private boolean ticking;
     private final Choreographer.FrameCallback frame = this::onFrame;
 
+    /**
+     * The window shows (not stopped in the background, not hidden). The
+     * Choreographer keeps its display frames coming to a window that does
+     * not, so while it does not, the frames asked for wait here
+     * ({@link #framesParked}, {@link #jsFrameParked}) and come once it shows
+     * again: nothing animates, renders a shader or runs a
+     * `requestAnimationFrame` callback for a window no one sees. A view
+     * detached from its window counts as not shown (it hears GONE) until it
+     * is attached to a shown one again.
+     */
+    private boolean windowShown = true;
+    private boolean framesParked;
+    private boolean jsFrameParked;
+
     private void onFrame(long nanos) {
         ticking = false;
+        if (!windowShown) {
+            framesParked = true;
+            return;
+        }
         if (handle != 0) mounter.outputs(Native.tick(handle, nanos));
     }
 
     /** Keeps frames coming while animated values animate. */
     void requestFrames() {
+        if (!windowShown) {
+            framesParked = true;
+            return;
+        }
         if (!ticking) {
             ticking = true;
             Choreographer.getInstance().postFrameCallback(frame);
         }
     }
 
+    @Override
+    protected void onWindowVisibilityChanged(int visibility) {
+        super.onWindowVisibilityChanged(visibility);
+        windowShown = visibility == VISIBLE;
+        if (!windowShown) return;
+        if (framesParked) {
+            framesParked = false;
+            requestFrames();
+        }
+        if (jsFrameParked) {
+            jsFrameParked = false;
+            Choreographer.getInstance().postFrameCallback(jsFrame);
+        }
+    }
+
     // --- Called by libnsh (any thread) ----------------------------------------------
 
     private final Choreographer.FrameCallback jsFrame = nanos -> {
-        if (handle != 0) Native.frame(handle);
+        if (handle == 0) return;
+        if (activityLifecycle == 2) {
+            // Stopped since it was registered: held as well.
+            jsFrameHeld = true;
+            return;
+        }
+        if (!windowShown) {
+            jsFrameParked = true;
+            return;
+        }
+        Native.frame(handle);
     };
+
+    /**
+     * JS asked for a frame while the activity was stopped: it waits until the activity starts again, as
+     * `requestAnimationFrame` waits on the other platforms while the app is out of sight (iOS and macOS fire no
+     * display link then, a browser no animation frame). Choreographer keeps sending a stopped activity's process
+     * vsyncs, so a loop on `next_frame()` would go on drawing what nobody sees.
+     */
+    private boolean jsFrameHeld;
 
     /** Where a shader's frames show. */
     interface ShaderFrames {
@@ -1175,6 +1471,22 @@ public class NshView extends FrameLayout {
         if (nav != null) nav.shaderFrame(pixels, width, height, replaces, overflow);
     }
 
+    private final android.graphics.Rect sightRect = new android.graphics.Rect();
+
+    /**
+     * Which of the shader views {@code ids} can be seen: shown, and not
+     * entirely clipped away by an ancestor (scrolled out of a scroll view).
+     * Called by libnsh on the UI thread during {@link Native#tick}.
+     */
+    boolean[] shadersInSight(int[] ids) {
+        boolean[] shown = new boolean[ids.length];
+        for (int i = 0; i < ids.length; i++) {
+            View v = mounter.view(ids[i]);
+            shown[i] = v != null && v.isShown() && v.getGlobalVisibleRect(sightRect);
+        }
+        return shown;
+    }
+
     /** A screen shader's frame where it replaces the surface. */
     @Override
     protected void dispatchDraw(android.graphics.Canvas canvas) {
@@ -1187,9 +1499,24 @@ public class NshView extends FrameLayout {
         super.dispatchDraw(canvas);
     }
 
-    /** JS waits for a display frame (`requestAnimationFrame`). */
+    private final Runnable postJsFrame = () -> {
+        if (activityLifecycle == 2) {
+            jsFrameHeld = true;
+        } else {
+            Choreographer.getInstance().postFrameCallback(jsFrame);
+        }
+    };
+
+    /**
+     * JS waits for a display frame (`requestAnimationFrame`). The request is an
+     * asynchronous message: after a view invalidates, ViewRootImpl holds
+     * ordinary messages behind a sync barrier until the next traversal, so a
+     * plain post would register the callback one vsync late and drop a frame.
+     */
     void requestJsFrame() {
-        main.post(() -> Choreographer.getInstance().postFrameCallback(jsFrame));
+        android.os.Message request = android.os.Message.obtain(main, postJsFrame);
+        request.setAsynchronous(true);
+        main.sendMessage(request);
     }
 
     void submit(byte[] ops, Object[] objects, long seq) {
@@ -1198,11 +1525,32 @@ public class NshView extends FrameLayout {
         });
     }
 
+    /** The engine handled the keyboard's move: the batches the app answered with are posted before this. */
+    void keyboardSettled() {
+        main.post(() -> {
+            if (handle != 0) mounter.keyboardSettled();
+        });
+    }
+
     /** The app's functions for the UI thread wait in Rust: run them after the batches before. */
     void runMainThreadTasks() {
         main.post(() -> {
             if (handle != 0) Native.runMainThreadTasks(handle);
         });
+    }
+
+    /** {@code nsh::native_view}: the view of node {@code id}, or null. UI thread. */
+    View nativeView(int id) {
+        return mounter.view(id);
+    }
+
+    /**
+     * {@code nsh::presenting_activity}: the activity the view shows in, or null when it is in none that can show
+     * anything (finishing or destroyed). UI thread.
+     */
+    Activity presentingActivity() {
+        Activity activity = activity(getContext());
+        return activity == null || activity.isFinishing() || activity.isDestroyed() ? null : activity;
     }
 
     void reportError(String message) {
@@ -1219,14 +1567,7 @@ public class NshView extends FrameLayout {
             String http = assetHttp;
             File dir = assetDir;
             String apk = assetApk;
-            if (http != null) {
-                HttpURLConnection c = (HttpURLConnection) new URL(http + path).openConnection();
-                try {
-                    return Net.readAll(c.getInputStream());
-                } finally {
-                    c.disconnect();
-                }
-            }
+            if (http != null) return Net.readDevServer(http + path);
             if (dir != null) {
                 try (InputStream in = new FileInputStream(new File(dir, path))) {
                     return Net.readAll(in);
@@ -1283,37 +1624,36 @@ public class NshView extends FrameLayout {
      * them, without the host's additional insets.
      */
     private int[] barsInView(WindowInsets insets) {
-        int top, right, bottom, left;
-        if (Build.VERSION.SDK_INT >= 30) {
-            android.graphics.Insets bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-            top = bars.top;
-            right = bars.right;
-            bottom = bars.bottom;
-            left = bars.left;
-        } else {
-            top = insets.getSystemWindowInsetTop();
-            right = insets.getSystemWindowInsetRight();
-            bottom = insets.getSystemWindowInsetBottom();
-            left = insets.getSystemWindowInsetLeft();
-        }
-        View window = getRootView();
-        int[] at = new int[2];
-        getLocationInWindow(at);
+        int[] bars = SafeInsets.from(insets);
+        int[] gaps = gaps();
         return new int[] {
-            Math.max(0, top - at[1]),
-            Math.max(0, right - (window.getWidth() - at[0] - getWidth())),
-            Math.max(0, bottom - (window.getHeight() - at[1] - getHeight())),
-            Math.max(0, left - at[0]),
+            Math.max(0, bars[0] - gaps[1]),
+            Math.max(0, bars[1] - gaps[2]),
+            Math.max(0, bars[2] - gaps[3]),
+            Math.max(0, bars[3] - gaps[0]),
         };
+    }
+
+    /**
+     * Between the view and its window's edges (px: left, top, right, bottom), without the window's pan ({@link
+     * WindowGaps}). None before the window's first layout: the view's own frame is still the one it had in the window
+     * it was in before, if any (the activity made again for a configuration change), and the layout publishes the
+     * environment again ({@link #onLayout}).
+     */
+    private int[] gaps() {
+        View window = getRootView();
+        if (window == this || window.getWidth() == 0 && window.getHeight() == 0) return new int[4];
+        int[] at = new int[2], rootAt = new int[2];
+        getLocationInWindow(at);
+        window.getLocationInWindow(rootAt);
+        return WindowGaps.of(at, getWidth(), getHeight(), rootAt, window.getWidth(), window.getHeight());
     }
 
     /** How far the system bars reach into this view from the top (0 when embedded below them). */
     private int topInset() {
         WindowInsets insets = getRootWindowInsets();
         if (insets == null) return 0;
-        int[] at = new int[2];
-        getLocationInWindow(at);
-        return Math.max(0, insets.getSystemWindowInsetTop() - at[1]);
+        return Math.max(0, insets.getSystemWindowInsetTop() - gaps()[1]);
     }
 
     /** Development: a status line over the app, or none. */

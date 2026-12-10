@@ -1,4 +1,4 @@
-// NSH 0.6.1 Android runtime, compiled from the crate's java/ sources
+// NSH 0.9.0 Android runtime, compiled from the crate's java/ sources
 // (README.md "Provenance"). Same sources NSH builds its runtime dex from.
 plugins {
     id "com.android.library"
