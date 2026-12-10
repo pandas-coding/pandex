@@ -707,7 +707,10 @@ next_url_scheme_open 全保留；0.7 新增 Rust host_call/host_post/on_host_eve
 nsh test 40/40；Linux 桌面窗口目视确认；nsh package android arm64 +
 ffi .so 重建 + assembleDebug + lintDebug（0 error）；真机 BVL-AN16 冒烟：
 首跑建库/增条目/锁定解锁往返/退后台立即锁/autofill 认证+填充/生物识别
-启用+解锁全过。CI 验证待推送。
+启用+解锁全过。提交 `c60c0ed` 经用户同意推送，CI run
+[48565300900](https://github.com/pandas-coding/pandex/actions/runs/48565300900)
+三 job 全绿（check 6m55s / browser-extension 9s / windows-package 23m33s，
+0.9.0 首次 Windows 打包无缓存），annotation 为 0。**NSH 0.9.0 升级闭环**。
 已处理：CI actions 升级消除 Node.js 20 弃用警告（2026-12-09，`27550c9`）——
 checkout v4→v7、cache v4→v6、upload-artifact v4→v7、setup-node v4→v7；
 breaking changes 逐项核对不影响本工作流（push/pull_request 触发、现有输入全兼容）。
