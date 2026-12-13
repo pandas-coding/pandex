@@ -690,3 +690,66 @@ test("lock wipes the open import password card", async () => {
   expect(app.texts()).toContain("Import backup");
   expect(app.texts()).not.toContain("Continue");
 });
+
+// The SAF dialog backgrounds the app; a bounded 60s grace keeps the session
+// alive while the user picks, then the default immediate lock returns.
+test("file dialog grace keeps the session, expiry locks", async () => {
+  const app = await open(".", { platform: "android", clock: {} });
+  await createVault(app);
+  await app.press("Export encrypted backup"); // dialog pending, no host answer
+  await app.setLifecycle("background");
+  await app.clock!.fastForward(30_000);
+  expect(app.texts()).toContain("Vault"); // within the grace: still unlocked
+  await app.clock!.fastForward(31_000);
+  expect(app.texts()).toContain("Unlock your vault"); // grace expired
+});
+
+// OEM lifecycle flicker around system dialogs must not end the grace early:
+// only the dialog's result restores the default immediate-lock policy.
+test("dialog grace survives lifecycle flicker until the result", async () => {
+  const app = await open(".", { platform: "android", clock: {} });
+  await createVault(app);
+  await app.press("Export encrypted backup");
+  await app.setLifecycle("background");
+  await app.setLifecycle("active"); // flicker before the real background
+  await app.setLifecycle("background");
+  await app.clock!.fastForward(5_000);
+  expect(app.texts()).toContain("Vault"); // grace still applies: no lock
+  await app.openWithUrl("pandex://app/hello?token=t0k&available=0");
+  await app.openWithUrl("pandex://app/export-result?token=t0k&ok=1");
+  expect(app.texts()).toContain("Backup saved.");
+  expect(app.texts()).toContain("Vault");
+});
+
+test("a dialog result before resume keeps the session unlocked", async () => {
+  const app = await open(".", { platform: "android", clock: {} });
+  await createVault(app);
+  await app.press("Export encrypted backup");
+  await app.setLifecycle("background");
+  await app.openWithUrl("pandex://app/hello?token=t0k&available=0");
+  await app.openWithUrl("pandex://app/export-result?token=t0k&ok=1");
+  await app.clock!.fastForward(1_000);
+  expect(app.texts()).toContain("Vault");
+  await app.setLifecycle("active");
+  expect(app.texts()).toContain("Vault");
+  expect(app.texts()).toContain("Backup saved.");
+  await app.setLifecycle("background");
+  expect(app.texts()).toContain("Unlock your vault");
+});
+
+test("returning from the dialog restores immediate background lock", async () => {
+  const app = await open(".", { platform: "android", clock: {} });
+  await createVault(app);
+  await app.press("Export encrypted backup");
+  await app.setLifecycle("background");
+  await app.clock!.fastForward(10_000);
+  expect(app.texts()).toContain("Vault");
+  await app.setLifecycle("active");
+  await app.openWithUrl("pandex://app/hello?token=t0k&available=0");
+  await app.openWithUrl("pandex://app/export-result?token=t0k&ok=1");
+  expect(app.texts()).toContain("Backup saved.");
+  expect(app.texts()).toContain("Vault"); // stayed unlocked through the dialog
+  await app.setLifecycle("background");
+  await app.clock!.fastForward(1_000);
+  expect(app.texts()).toContain("Unlock your vault"); // default grace 0 is back
+});

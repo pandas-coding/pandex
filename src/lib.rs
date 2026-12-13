@@ -22,8 +22,8 @@ use nsh_core::picker::{FilePickRequest, PickedStatus};
 use nsh_core::platform::{Lifecycle, Os};
 use nsh_core::prelude::*;
 use pandex_core::{
-    Core, EntryDraft, EntrySummary, Error, FileStore, MemoryStore, PlaintextFormat, Snapshot,
-    SyncErrorKind, SyncPhase, SyncSnapshot, SyncState, VaultStore, backup_filename,
+    Core, EntryDraft, EntrySummary, Error, FileStore, LockPolicy, MemoryStore, PlaintextFormat,
+    Snapshot, SyncErrorKind, SyncPhase, SyncSnapshot, SyncState, VaultStore, backup_filename,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -135,6 +135,7 @@ pub fn App() -> impl IntoElement {
     let bk_password = signal(String::new());
     let bk_result = signal(String::new());
     let bk_pending = signal(Option::<(PathBuf, usize)>::None);
+    let bk_restore_on_active = signal(false);
 
     let refresh: Rc<dyn Fn()> = {
         let state = Rc::clone(&state);
@@ -161,32 +162,61 @@ pub fn App() -> impl IntoElement {
     };
     // Wipe every plaintext-bearing input: master password, entry form and
     // the sync pairing material (it carries the capability token).
-    let clear_secrets: Rc<dyn Fn()> = Rc::new(move || {
-        password.set(String::new());
-        confirm.set(String::new());
-        error.set(String::new());
-        form_open.set(false);
-        editing_id.set(String::new());
-        f_title.set(String::new());
-        f_username.set(String::new());
-        f_password.set(String::new());
-        f_url.set(String::new());
-        sync_url.set(String::new());
-        sync_vid.set(String::new());
-        sync_tok.set(String::new());
-        sync_pairing.set(String::new());
-        pw_current.set(String::new());
-        pw_new.set(String::new());
-        pw_confirm.set(String::new());
-        pw_form_open.set(false);
-        bk_stage.set(String::new());
-        bk_format.set(String::new());
-        bk_bytes.set(None);
-        bk_password.set(String::new());
-        let mut pending = bk_pending.get();
-        cleanup_export(&mut pending);
-        bk_pending.set(None);
-    });
+    let clear_secrets: Rc<dyn Fn()> = {
+        let core = Rc::clone(&state.core);
+        Rc::new(move || {
+            password.set(String::new());
+            confirm.set(String::new());
+            error.set(String::new());
+            form_open.set(false);
+            editing_id.set(String::new());
+            f_title.set(String::new());
+            f_username.set(String::new());
+            f_password.set(String::new());
+            f_url.set(String::new());
+            sync_url.set(String::new());
+            sync_vid.set(String::new());
+            sync_tok.set(String::new());
+            sync_pairing.set(String::new());
+            pw_current.set(String::new());
+            pw_new.set(String::new());
+            pw_confirm.set(String::new());
+            pw_form_open.set(false);
+            bk_stage.set(String::new());
+            bk_format.set(String::new());
+            bk_bytes.set(None);
+            bk_password.set(String::new());
+            let mut pending = bk_pending.get();
+            cleanup_export(&mut pending);
+            bk_pending.set(None);
+            // A lock ends any in-flight dialog grace: the next session starts
+            // under the default policy.
+            bk_restore_on_active.set(false);
+            core.borrow_mut().set_lock_policy(LockPolicy::default());
+        })
+    };
+    let bk_dialog_begin: Rc<dyn Fn()> = {
+        let core = Rc::clone(&state.core);
+        Rc::new(move || {
+            bk_restore_on_active.set(false);
+            core.borrow_mut().set_lock_policy(LockPolicy {
+                idle_timeout_secs: 300,
+                background_grace_secs: 60,
+            });
+        })
+    };
+    let bk_dialog_end: Rc<dyn Fn()> = {
+        let core = Rc::clone(&state.core);
+        Rc::new(move || {
+            // Android can deliver the result before onResume. Restoring zero
+            // grace now would let tick/on_foreground lock on the old timestamp.
+            if lifecycle() == Lifecycle::Active {
+                core.borrow_mut().set_lock_policy(LockPolicy::default());
+            } else {
+                bk_restore_on_active.set(true);
+            }
+        })
+    };
     #[cfg(windows)]
     if browser_ipc_enabled {
         match ipc::start() {
@@ -365,7 +395,13 @@ pub fn App() -> impl IntoElement {
             let was_locked = core.snapshot().is_locked;
             match lifecycle {
                 Lifecycle::Background => core.on_background(now),
-                Lifecycle::Active => core.on_foreground(now),
+                Lifecycle::Active => {
+                    core.on_foreground(now);
+                    if bk_restore_on_active.get_untracked() {
+                        bk_restore_on_active.set(false);
+                        core.set_lock_policy(LockPolicy::default());
+                    }
+                }
                 Lifecycle::Inactive => {}
             }
             let locked = core.snapshot().is_locked;
@@ -388,6 +424,7 @@ pub fn App() -> impl IntoElement {
         let state = Rc::clone(&state);
         let refresh = Rc::clone(&refresh);
         let touch = Rc::clone(&touch);
+        let bk_dialog_end = Rc::clone(&bk_dialog_end);
         spawn(async move {
             drop(open_url("pandex://host/hello"));
             drop(open_url("pandex://host/autofill/hello"));
@@ -465,8 +502,10 @@ pub fn App() -> impl IntoElement {
                         }
                     }
                     "export-result" => {
-                        // The host copied the export temp file through SAF
-                        // (or failed): zeroize and remove it either way.
+                        // The host copied the export bytes through SAF (or
+                        // failed): zeroize and remove the temp file either
+                        // way, and end the dialog grace.
+                        bk_dialog_end();
                         let mut pending = bk_pending.get();
                         cleanup_export(&mut pending);
                         bk_pending.set(None);
@@ -988,18 +1027,25 @@ pub fn App() -> impl IntoElement {
     let bk_export_encrypted: Rc<dyn Fn()> = {
         let core = Rc::clone(&state.core);
         let touch = Rc::clone(&touch);
+        let bk_dialog_begin = Rc::clone(&bk_dialog_begin);
+        let bk_dialog_end = Rc::clone(&bk_dialog_end);
         Rc::new(move || {
             touch();
             bk_result.set(String::new());
-            match core.borrow().export_backup() {
-                Ok(bytes) => save_export(
-                    Zeroizing::new(bytes),
-                    backup_filename(now_secs()),
-                    "pandex",
-                    bk_result,
-                    error,
-                    bk_pending,
-                ),
+            let exported = core.borrow().export_backup();
+            match exported {
+                Ok(bytes) => {
+                    bk_dialog_begin();
+                    save_export(
+                        Zeroizing::new(bytes),
+                        backup_filename(now_secs()),
+                        "pandex",
+                        bk_result,
+                        error,
+                        bk_pending,
+                        Rc::clone(&bk_dialog_end),
+                    );
+                }
                 Err(e) => error.set(error_message(e)),
             }
         })
@@ -1032,6 +1078,8 @@ pub fn App() -> impl IntoElement {
     let bk_plain_confirm: Rc<dyn Fn()> = {
         let core = Rc::clone(&state.core);
         let touch = Rc::clone(&touch);
+        let bk_dialog_begin = Rc::clone(&bk_dialog_begin);
+        let bk_dialog_end = Rc::clone(&bk_dialog_end);
         Rc::new(move || {
             touch();
             let json = bk_format.get() == "json";
@@ -1041,9 +1089,11 @@ pub fn App() -> impl IntoElement {
                 PlaintextFormat::Csv
             };
             let ext = if json { "json" } else { "csv" };
-            match core.borrow().export_plaintext(format) {
+            let exported = core.borrow().export_plaintext(format);
+            match exported {
                 Ok(bytes) => {
                     bk_stage.set(String::new());
+                    bk_dialog_begin();
                     save_export(
                         bytes,
                         format!("pandex-plaintext-{}.{ext}", now_secs()),
@@ -1051,6 +1101,7 @@ pub fn App() -> impl IntoElement {
                         bk_result,
                         error,
                         bk_pending,
+                        Rc::clone(&bk_dialog_end),
                     );
                 }
                 Err(e) => error.set(error_message(e)),
@@ -1070,10 +1121,14 @@ pub fn App() -> impl IntoElement {
     };
     let bk_import: Rc<dyn Fn()> = {
         let touch = Rc::clone(&touch);
+        let bk_dialog_begin = Rc::clone(&bk_dialog_begin);
+        let bk_dialog_end = Rc::clone(&bk_dialog_end);
         Rc::new(move || {
             touch();
             bk_result.set(String::new());
             error.set(String::new());
+            bk_dialog_begin();
+            let bk_dialog_end = Rc::clone(&bk_dialog_end);
             spawn(async move {
                 // The picker hands back the bytes directly (Android: SAF
                 // ACTION_OPEN_DOCUMENT; desktops: the open dialog), so no
@@ -1081,7 +1136,9 @@ pub fn App() -> impl IntoElement {
                 let request = FilePickRequest::new(false, 1)
                     .filter(FileFilter::new("Pandex backup", ["pandex"]))
                     .max_size(16 * 1024 * 1024);
-                let Some(file) = pick_files(request).await.into_iter().next() else {
+                let picked = pick_files(request).await;
+                bk_dialog_end();
+                let Some(file) = picked.into_iter().next() else {
                     return; // cancelled
                 };
                 if file.status == PickedStatus::TooLarge {
@@ -1337,7 +1394,7 @@ pub fn App() -> impl IntoElement {
                                     let list = move || {
                                         let open_edit = Rc::clone(&open_edit);
                                         let delete = Rc::clone(&delete);
-                                        view().flex_1().gap_3().child(each(
+                                        view().gap_3().child(each(
                                             move || entries.get(),
                                             |item| item.id.clone(),
                                             move |item, _| {
@@ -1425,7 +1482,6 @@ pub fn App() -> impl IntoElement {
                                         let touch = Rc::clone(&touch);
                                         move || {
                                             view()
-                                                .flex_1()
                                                 .gap_5()
                                                 .child(
                                                     text(move || {
@@ -1532,7 +1588,14 @@ pub fn App() -> impl IntoElement {
                                             Rc::clone(&browser_allow),
                                             Rc::clone(&browser_deny),
                                         ))
-                                        .child(when(move || form_open.get(), form).otherwise(list))
+                                        // Everything below the header scrolls:
+                                        // the settings sections grew past one
+                                        // screen and used to overlap the list.
+                                        .child(
+                                            scroll().flex_1().child(
+                                                view()
+                                                    .gap_5()
+                                                    .child(when(move || form_open.get(), form).otherwise(list))
                                         .child(when(
                                             move || !form_open.get() && !pw_form_open.get(),
                                             move || error_banner(error),
@@ -1632,20 +1695,22 @@ pub fn App() -> impl IntoElement {
                                                 )
                                             }
                                         }))
-                                        .child(when(move || !form_open.get(), {
-                                            let controls = backup_controls.clone();
-                                            let touch = Rc::clone(&touch);
-                                            move || {
-                                                backup_section(
-                                                    bk_stage,
-                                                    bk_password,
-                                                    bk_result,
-                                                    error,
-                                                    controls.clone(),
-                                                    Rc::clone(&touch),
-                                                )
-                                            }
-                                        }))
+                                                    .child(when(move || !form_open.get(), {
+                                                        let controls = backup_controls.clone();
+                                                        let touch = Rc::clone(&touch);
+                                                        move || {
+                                                            backup_section(
+                                                                bk_stage,
+                                                                bk_password,
+                                                                bk_result,
+                                                                error,
+                                                                controls.clone(),
+                                                                Rc::clone(&touch),
+                                                            )
+                                                        }
+                                                    })),
+                                            ),
+                                        )
                                 }
                             };
                             when(move || state_unlock.snapshot.get().is_locked, unlock_screen)
@@ -2395,9 +2460,11 @@ fn backup_section(
 
 /// Write the export bytes to the user-chosen destination. Android has no
 /// save dialog (NSH 0.9.0): the bytes land in a private 0600 cache file and
-/// the Kotlin host copies them through SAF (`pandex://host/export-file`),
-/// reporting back `export-result`; the temp file is zeroized and removed on
-/// the result or on lock. Desktops write straight to the picked path.
+/// the Kotlin host reads them at request time, writes them through SAF
+/// (`pandex://host/export-file` → `export-result`); the temp file is zeroized
+/// and removed on the result or on lock. Desktops write straight to the
+/// picked path. `dialog_end` restores the default lock policy once the
+/// dialog resolves (the caller began a bounded grace before it).
 fn save_export(
     bytes: Zeroizing<Vec<u8>>,
     filename: String,
@@ -2405,6 +2472,7 @@ fn save_export(
     result: Signal<String>,
     error: Signal<String>,
     pending: Signal<Option<(PathBuf, usize)>>,
+    dialog_end: Rc<dyn Fn()>,
 ) {
     if os() == Os::Android {
         let mut old = pending.get();
@@ -2414,6 +2482,7 @@ fn save_export(
         let dir = cache_dir().unwrap_or_else(std::env::temp_dir);
         if std::fs::create_dir_all(&dir).is_err() {
             error.set("Could not write the backup file.".to_owned());
+            dialog_end();
             return;
         }
         let path = dir.join(format!(
@@ -2422,9 +2491,11 @@ fn save_export(
         ));
         if write_private(&path, &bytes).is_err() {
             error.set("Could not write the backup file.".to_owned());
+            dialog_end();
             return;
         }
         pending.set(Some((path.clone(), bytes.len())));
+        // The dialog grace ends when the host's export-result arrives.
         drop(open_url(format!(
             "pandex://host/export-file?path={}&name={}",
             path.display(),
@@ -2436,7 +2507,9 @@ fn save_export(
                 .file_name(filename)
                 .filter(FileFilter::new("Pandex backup", [extension]))
                 .button_label("Export");
-            match pick_save_path(dialog).await {
+            let picked = pick_save_path(dialog).await;
+            dialog_end();
+            match picked {
                 Ok(Some(path)) => match std::fs::write(&path, &bytes) {
                     Ok(()) => {
                         error.set(String::new());

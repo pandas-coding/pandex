@@ -34,6 +34,7 @@ import java.util.function.IntConsumer
 class MainActivity : Activity() {
     private var view: NshView? = null
     private var secureWindowManager: SecureWindowManager? = null
+    private var export: ExportFile? = null
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
@@ -47,7 +48,13 @@ class MainActivity : Activity() {
         // path; replies go back through openUrl (pandex://app/...?token=...).
         val biometric = BiometricUnlock(this) { url -> v.openUrl(url) }
         val autofill = AutofillGate(this) { url -> v.openUrl(url) }
-        v.setOpenUrlHandler { url -> autofill.handle(url) || biometric.handle(url) }
+        // Backup export (slice ③): replies carry the biometric launch token.
+        // Must run before biometric.handle, which claims every host/ URL.
+        val exportFile = ExportFile(this, { url -> v.openUrl(url) }, biometric.token)
+        export = exportFile
+        v.setOpenUrlHandler { url ->
+            autofill.handle(url) || exportFile.handle(url) || biometric.handle(url)
+        }
         v.handleNotificationIntent(intent)
         if (state == null) v.handleUrlSchemeIntent(intent)
         v.runRustApp("nsh")
@@ -58,12 +65,44 @@ class MainActivity : Activity() {
         systemBars(this)
     }
 
+    // Lifecycle diagnostics: OEMs can emit transitions out of order around
+    // system dialogs (SAF); the P7 lock policy interacts with them.
+    override fun onStart() {
+        super.onStart()
+        android.util.Log.d("PandexLifecycle", "onStart")
+    }
+
+    override fun onResume() {
+        super.onResume()
+        android.util.Log.d("PandexLifecycle", "onResume")
+    }
+
+    override fun onPause() {
+        super.onPause()
+        android.util.Log.d("PandexLifecycle", "onPause")
+    }
+
+    override fun onStop() {
+        super.onStop()
+        android.util.Log.d("PandexLifecycle", "onStop")
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        android.util.Log.d("PandexLifecycle", "focus=$hasFocus")
+    }
+
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         view?.let {
             it.handleNotificationIntent(intent)
             it.handleUrlSchemeIntent(intent)
         }
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        export?.onActivityResult(requestCode, resultCode, data)
     }
 
     /** Android 12 and older: the app gets the back button first. */

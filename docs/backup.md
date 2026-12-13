@@ -75,11 +75,20 @@ headless 测试可经 `app.onPick` 驱动（`pick_open_path`/`pick_paths` 无测
 生物识别/autofill 的宿主模式）：
 
 - app 写临时文件 → `open_url("pandex://host/export-file?path=<cache路径>&name=<建议文件名>")`。
-- MainActivity 拦截 → `ACTION_CREATE_DOCUMENT`（EXTRA_TITLE=建议名）→
-  拷贝文件流到用户选定 URI → 回 `pandex://host/export-result?ok=1|0&code=<错误码>`。
-- app 收到结果后零化删除临时文件；锁定/撤销/挂断按现有通道纪律处理。
+- MainActivity 拦截 → **立即读入字节到进程私有内存**（SAF 对话框使 app 退
+  后台，P7 立即锁会零化删除临时文件，故不能等保存后再读）→
+  `ACTION_CREATE_DOCUMENT`（EXTRA_TITLE=建议名）→ 从内存写出到用户选定
+  URI → 零化缓冲 → 回 `pandex://app/export-result?ok=1|0&code=<错误码>`。
+- app 侧临时文件在结果/锁定/新导出时零化删除（宿主不删）；宿主缓冲用后零化。
 - 消息只带路径与文件名，**不带内容**（URL 尺寸无关）。
 - 宿主 Kotlin 实现，`pandex://host/` 前缀 + 每进程 launch token 校验沿用。
+
+**文件对话框期间的锁定策略（真机实测后增补）**：SAF 对话框使 app 退后台，
+P7 默认宽限 0 会立即锁定并清掉导入/导出流。故对话框在途期间临时改用
+**有界 60s 后台宽限**（复用 LockPolicy，不全局放宽）。如果结果先于前台事件
+到达，先按原宽限检查这次后台停留，再恢复默认立即锁；前台事件本身不会结束仍
+在等待结果的对话框。超过宽限仍会锁定，清理纪律不变。验收目标：在宽限内
+完成导入选文件或导出保存后，回到原已解锁的列表屏。
 
 ## UI
 
@@ -113,6 +122,18 @@ headless 测试可经 `app.onPick` 驱动（`pick_open_path`/`pick_paths` 无测
    临时文件生命周期；BVL-AN16 真机：加密导出→替换恢复→合并、明文导出
    两种格式、临时文件无残余。
 4. **收尾**：threat-model/roadmap/architecture 回写，CI 全绿。
+
+## Android 验收记录（2026-12-13）
+
+荣耀 BVL-AN16 真机日志确认保存结果先于 `onResume`。修复前，结果处理提前
+恢复零宽限，后台计时器或前台复查会据此立即锁库。新增回归用例先复现失败，
+再验证修复后仍会在下一次正常退后台时锁库。
+
+- 加密导出保存后显示 `Backup saved.`，停留在已解锁的密码库。
+- 导入选档后显示备份密码卡；取消不执行导入，再按 Home 仍立即锁库。
+- 本地：Rust fmt/Clippy/183 项测试、`nsh check`、`nsh test` 57/57，
+  Android ARM64 打包、debug/release 构建、app/autofill lint 均通过。
+- 本轮未在真机执行合并导入；替换及合并仍有自动化回归覆盖。
 
 验证纪律沿用：先本地（fmt/clippy -D warnings/test --workspace/nsh test +
 构建链 + 真机）再推送 CI；提交/推送每次征得用户同意。

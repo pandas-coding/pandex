@@ -35,7 +35,9 @@ class BiometricUnlock(
     private val activity: Activity,
     private val send: (String) -> Unit,
 ) {
-    private val token: String = randomHex(16)
+    // Read by MainActivity to arm ExportFile's replies: the app checks
+    // export-result against this same per-launch token.
+    val token: String = randomHex(16)
     private var promptRunning = false
 
     /** MainActivity's OpenUrlHandler: true when this URL is ours. */
