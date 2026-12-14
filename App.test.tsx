@@ -344,6 +344,7 @@ test("enable sync shows the pairing material and copy action", async () => {
     /http:\/\/127\.0\.0\.1:9\n[0-9a-f]{32}\n[0-9a-f]{64}/.test(pairing!),
   ).toBe(true);
   expect(app.texts()).toContain("Copy pairing");
+  expect(app.count("id:sync-pairing-qr")).toBe(1);
   expect(app.texts()).toContain("Sync now");
   expect(app.texts()).toContain("Rotate token");
   expect(app.texts()).toContain("Disable sync");
@@ -360,6 +361,84 @@ test("disable sync returns to off", async () => {
   await app.press("Disable sync");
   expect(app.texts()).toContain("Sync: Off");
   expect(app.texts()).not.toContain("Copy pairing");
+  expect(app.count("id:sync-pairing-qr")).toBe(0);
+});
+
+// QR pairing (docs/qr-pairing.md): the paste box parses the three-line
+// pairing string into the restore fields; the user still confirms restore.
+test("paste pairing string fills the restore fields", async () => {
+  const app = await open(".");
+  // Focus the input first: paste lands in the focused field.
+  await app.type("id:restore-paste", "x");
+  await app.clear("id:restore-paste");
+  await app.paste("id:restore-paste", {
+    text:
+      "http://127.0.0.1:9\n0123456789abcdef0123456789abcdef\n" +
+      "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  });
+  await app.press("Fill from pairing string");
+  expect(app.value("id:restore-url")).toBe("http://127.0.0.1:9");
+  expect(app.value("id:restore-vid")).toBe("0123456789abcdef0123456789abcdef");
+  expect(app.value("id:restore-tok")).toBe(
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  );
+  expect(app.value("id:restore-paste")).toBe("");
+});
+
+test("paste pairing string rejects a wrong shape", async () => {
+  const app = await open(".");
+  await app.type("id:restore-paste", "not-a-pairing-string");
+  await app.press("Fill from pairing string");
+  expect(app.texts()).toContain(
+    "Paste the three-line pairing string (URL, vault ID, token).",
+  );
+  expect(app.value("id:restore-url")).toBe("");
+});
+
+// QR pairing (docs/qr-pairing.md): the Android scanner channel — the
+// button opens the host scanner; the hex-encoded result fills the restore
+// fields (headless plays the host, as with the SAF export channel).
+test("android scan pairing fills the restore fields via the host channel", async () => {
+  const app = await open(".", { platform: "android" });
+  await app.openWithUrl("pandex://app/hello?token=t0k&available=0");
+  expect(app.texts()).toContain("Scan QR code");
+  await app.press("Scan QR code");
+  expect(
+    app.openedUrls().some((u) => u.startsWith("pandex://host/scan-pairing")),
+  ).toBe(true);
+
+  const raw =
+    "http://127.0.0.1:9\n0123456789abcdef0123456789abcdef\n" +
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+  const hex = Array.from(raw, (c) =>
+    c.charCodeAt(0).toString(16).padStart(2, "0"),
+  ).join("");
+
+  // A result without the launch token is ignored.
+  await app.openWithUrl(`pandex://app/sync/pairing?token=evil&data=${hex}`);
+  expect(app.value("id:restore-url")).toBe("");
+  await app.openWithUrl(`pandex://app/sync/pairing?token=t0k&data=${hex}`);
+  expect(app.value("id:restore-url")).toBe("http://127.0.0.1:9");
+  expect(app.value("id:restore-vid")).toBe("0123456789abcdef0123456789abcdef");
+  expect(app.value("id:restore-tok")).toBe(
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  );
+
+  // A denied camera permission surfaces; a user cancel stays silent.
+  await app.openWithUrl("pandex://app/sync/pairing?token=t0k&code=permission");
+  expect(app.texts()).toContain(
+    "Camera permission is needed to scan the pairing QR.",
+  );
+  await app.openWithUrl("pandex://app/sync/pairing?token=t0k&code=canceled");
+  expect(app.texts()).toContain(
+    "Camera permission is needed to scan the pairing QR.",
+  );
+});
+
+test("the scanner entry is Android-only", async () => {
+  const app = await open(".");
+  expect(app.texts()).not.toContain("Scan QR code");
+  expect(app.texts()).toContain("Fill from pairing string");
 });
 
 test("lock wipes the pairing material but keeps the configuration", async () => {

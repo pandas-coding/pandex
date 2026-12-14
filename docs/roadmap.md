@@ -694,6 +694,13 @@ Show/Hide 显示开关（本地全绿 + 真机确认）。显示开关与文档�
 [49310371942](https://github.com/pandas-coding/pandex/actions/runs/49310371942)
 三 job 全绿，**备份功能闭环**。
 
+**QR 配对**（[设计与验收记录](qr-pairing.md)）：2026-12-14 完成——
+配对卡 QR 显示（纯 Rust qrcode + NSH svg）、恢复侧粘贴解析框、
+Android 应用内扫码（CameraX + ML Kit，用户决策解除 :app 零 androidx
+约束）；荣耀 BVL-AN16 + 桌面 Linux 双端真机验收通过（扫码三框自动
+填入逐字一致）。顺带修复桌面 `capabilities.windows` 授权缺失与首跑屏
+无滚动两处缺口。待提交/推送。
+
 维护事项（可随任意阶段顺带）：release 签名 keystore（P10 前必须）。
 已处理：NSH 0.6.1 → 0.9.0 升级（2026-12-10，评审通过后用户批准实施）。
 评审结论（对照 0.9.0 源码逐项实测）：Windows open_url 拦截钩子仍缺失、

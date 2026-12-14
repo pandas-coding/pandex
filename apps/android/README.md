@@ -73,8 +73,9 @@ UI 引擎。首批 API：创建/解锁/锁定、能力快照、按域名查询 s
 
 - **instrumented 冒烟**（真机/模拟器）：`gradle :autofill:connectedDebugAndroidTest`
   ——`:autofill` 测试进程内加载 .so 走创建→添加→域名查询→披露→锁定/解锁全往返。
-  androidx.test 仅在 androidTest 配置（`android.useAndroidX=true`），
-  `:app` 运行时保持零 androidx。
+  androidx.test 仅在 androidTest 配置（`android.useAndroidX=true`）。
+  `:app` 运行时自 QR 配对（2026-12-14，docs/qr-pairing.md）起引入
+  CameraX + ML Kit（用户决策解除原零 androidx 约束）；:autofill 边界不变。
 
 ## 构建 / 安装
 

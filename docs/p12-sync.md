@@ -153,7 +153,8 @@ HTTP 原生 CAS——裸二进制 body + `ETag`/`If-Match` 版本头（零编码
 
 - **首设备启用**（已有库）：设置 → 启用同步 → core 生成 vault_id + token →
   `PUT`（If-Match: 0）上传当前 blob → 写 sync.json。UI 提供可复制的
-  配对串（URL + vault_id + token；QR 码为后续可选）。
+  配对串（URL + vault_id + token；QR 码已于 2026-12-14 实现，
+  见 [qr-pairing.md](qr-pairing.md)）。
 - **第二设备恢复**（空本地库）：输入 URL + vault_id + token → `GET` blob →
   `Core::restore_from_sync(bytes)`（结构校验 + 原子落盘，保持锁定）→
   主密码解锁 → 写 sync.json。本地已有库时拒绝恢复（`VaultExists`）；

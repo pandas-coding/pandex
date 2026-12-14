@@ -333,6 +333,20 @@ unpacked ID，Firefox `browser_specific_settings.gecko.id`。安装/卸载走
 - **密码显示开关（2026-12-14）**：条目编辑屏密码框默认遮蔽，Show/Hide
   显式切换；表单打开/关闭与锁库一律复位为遮蔽，明文不留暴露态。
 
+## QR 配对（2026-12-14 定稿）
+
+设计与验收见 [qr-pairing.md](qr-pairing.md)。
+
+- QR 内容 = 现有三行配对串，能力暴露面与文本显示等同（令牌只换取
+  密文）；主窗与扫码窗均 FLAG_SECURE。
+- 扫码为纯本地推理（ML Kit bundled 模型），不产生网络请求；CAMERA
+  运行时授权、可撤销，拒绝给错误行不崩溃。
+- 扫码结果经每进程随机 token 门禁的 URL 通道回传（hex 编码），
+  app 侧格式校验后仅填恢复表单，恢复仍走 core `pair_sync`
+  （空库门槛 + 结构校验 + 保持锁定）。
+- :app 运行时引入 CameraX/ML Kit（androidx），用户 2026-12-14 决策
+  解除原零 androidx 约束；:autofill 的 VEK 边界不变。
+
 ## 信任边界
 
 主进程持有 VEK；autofill 经 UniFFI（P9）、浏览器扩展经 Native Messaging 命名

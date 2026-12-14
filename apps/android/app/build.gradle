@@ -66,4 +66,13 @@ dependencies {
     // P10: the real autofill service ships in release too (the M0 spike was
     // debug-only). :autofill carries the UniFFI bindings + libpandex_ffi.so.
     implementation project(":autofill")
+    // QR pairing (docs/qr-pairing.md): in-app camera scanning. User decision
+    // 2026-12-14 lifts the former zero-androidx runtime rule for :app.
+    // ML Kit ships the bundled barcode model — scanning stays fully local.
+    implementation "androidx.activity:activity:1.9.3"
+    implementation "androidx.camera:camera-core:1.4.2"
+    implementation "androidx.camera:camera-camera2:1.4.2"
+    implementation "androidx.camera:camera-lifecycle:1.4.2"
+    implementation "androidx.camera:camera-view:1.4.2"
+    implementation "com.google.mlkit:barcode-scanning:17.3.0"
 }

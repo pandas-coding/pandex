@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use nsh_base::theme;
 use nsh_core::cache_dir;
-use nsh_core::element::{AutoFill, input};
+use nsh_core::element::{AutoFill, ImageSrc, input, svg};
 use nsh_core::file_dialog::{FileFilter, SaveDialog};
 use nsh_core::picker::{FilePickRequest, PickedStatus};
 use nsh_core::platform::{Lifecycle, Os};
@@ -118,6 +118,7 @@ pub fn App() -> impl IntoElement {
     let sync_url = signal(String::new());
     let sync_vid = signal(String::new());
     let sync_tok = signal(String::new());
+    let sync_paste = signal(String::new());
     let sync_pairing = signal(String::new());
     // P12 acceptance: master-password change form. The core re-wraps the
     // same VEK; these inputs carry passwords and are wiped on lock.
@@ -181,6 +182,7 @@ pub fn App() -> impl IntoElement {
             sync_url.set(String::new());
             sync_vid.set(String::new());
             sync_tok.set(String::new());
+            sync_paste.set(String::new());
             sync_pairing.set(String::new());
             pw_current.set(String::new());
             pw_new.set(String::new());
@@ -518,6 +520,37 @@ pub fn App() -> impl IntoElement {
                             bk_result.set("Backup saved.".to_owned());
                         } else if param(&params, "code").as_deref() != Some("canceled") {
                             error.set("Could not save the backup file.".to_owned());
+                        }
+                    }
+                    "sync/pairing" => {
+                        // QR scan result (docs/qr-pairing.md): the host
+                        // hex-encodes the raw pairing string. Fill the
+                        // restore fields; the user confirms with Restore.
+                        let raw = param(&params, "data")
+                            .and_then(|s| hex_decode(&s))
+                            .and_then(|b| String::from_utf8(b).ok());
+                        match raw.as_deref().and_then(parse_pairing) {
+                            Some((url, vid, tok)) => {
+                                sync_url.set(url);
+                                sync_vid.set(vid);
+                                sync_tok.set(tok);
+                                error.set(String::new());
+                                touch();
+                            }
+                            None => {
+                                let code = param(&params, "code").unwrap_or_default();
+                                if code == "permission" {
+                                    error.set(
+                                        "Camera permission is needed to scan the pairing QR."
+                                            .to_owned(),
+                                    );
+                                } else if code != "canceled" {
+                                    error.set(
+                                        "The scanned code is not a Pandex pairing string."
+                                            .to_owned(),
+                                    );
+                                }
+                            }
                         }
                     }
                     _ => {}
@@ -944,6 +977,37 @@ pub fn App() -> impl IntoElement {
             drop(set_clipboard_text(pairing));
         }
     });
+    // QR pairing (docs/qr-pairing.md): paste the three-line pairing string
+    // (or a scanner result) to fill the restore fields; the user still
+    // confirms with the restore button.
+    let sync_fill_paste: Rc<dyn Fn()> = {
+        let touch = Rc::clone(&touch);
+        Rc::new(move || {
+            touch();
+            match parse_pairing(&sync_paste.get()) {
+                Some((url, vid, tok)) => {
+                    sync_url.set(url);
+                    sync_vid.set(vid);
+                    sync_tok.set(tok);
+                    sync_paste.set(String::new());
+                    error.set(String::new());
+                }
+                None => error
+                    .set("Paste the three-line pairing string (URL, vault ID, token).".to_owned()),
+            }
+        })
+    };
+    // QR pairing (docs/qr-pairing.md): the restore form's scanner entry is
+    // Android-only (the host owns the camera); other platforms keep paste.
+    let sync_scan: Rc<dyn Fn()> = {
+        let touch = Rc::clone(&touch);
+        Rc::new(move || {
+            touch();
+            if os() == Os::Android {
+                drop(open_url("pandex://host/scan-pairing"));
+            }
+        })
+    };
     let sync_pair: Rc<dyn Fn()> = {
         let core = Rc::clone(&state.core);
         let refresh = Rc::clone(&refresh);
@@ -1779,12 +1843,16 @@ pub fn App() -> impl IntoElement {
                         let create = Rc::clone(&create);
                         let touch = Rc::clone(&touch);
                         let sync_pair = Rc::clone(&sync_pair);
+                        let sync_fill_paste = Rc::clone(&sync_fill_paste);
+                        let sync_scan = Rc::clone(&sync_scan);
                         let restore_state = Rc::clone(&state);
                         move || {
-                            view()
-                                .flex_1()
-                                .justify_center()
-                                .gap_6()
+                            // The restore section can exceed a phone viewport:
+                            // scroll, like the vault list screen.
+                            scroll().flex_1().child(
+                                view()
+                                    .gap_6()
+                                    .py_6()
                                 .child(
                                     view()
                                         .items_center()
@@ -1834,6 +1902,29 @@ pub fn App() -> impl IntoElement {
                                         .text_color(move || theme().muted_foreground),
                                 )
                                 .child(field(
+                                    "restore-paste",
+                                    "Paste the pairing string (3 lines)",
+                                    sync_paste,
+                                    false,
+                                    Rc::clone(&sync_fill_paste),
+                                    Rc::clone(&touch),
+                                ))
+                                .child(button(
+                                    "Fill from pairing string",
+                                    false,
+                                    true,
+                                    Rc::clone(&sync_fill_paste),
+                                ))
+                                .child(when(
+                                    || os() == Os::Android,
+                                    {
+                                        let scan = Rc::clone(&sync_scan);
+                                        move || {
+                                            button("Scan QR code", false, true, Rc::clone(&scan))
+                                        }
+                                    },
+                                ))
+                                .child(field(
                                     "restore-url",
                                     "Server URL",
                                     sync_url,
@@ -1877,6 +1968,7 @@ pub fn App() -> impl IntoElement {
                                         }
                                     },
                                 ))
+                            )
                         }
                     }),
                 ),
@@ -1899,6 +1991,41 @@ pub fn App() -> impl IntoElement {
 /// clock of its own for security decisions.
 fn now_secs() -> u64 {
     (nsh_core::time::unix_ms() / 1000.0) as u64
+}
+
+/// Parse the pairing string shared by the paste box and the Android scanner
+/// result: three whitespace-separated tokens (URL, vault ID, token). The
+/// copied material is three lines, but a single-line input turns pasted
+/// newlines into spaces — both shapes parse. Formatting only; the core's
+/// `pair_sync` still validates the material and the empty-vault gate.
+fn parse_pairing(raw: &str) -> Option<(String, String, String)> {
+    let parts: Vec<&str> = raw.split_whitespace().collect();
+    if parts.len() != 3 {
+        return None;
+    }
+    Some((
+        parts[0].to_owned(),
+        parts[1].to_owned(),
+        parts[2].to_owned(),
+    ))
+}
+
+/// The pairing QR as SVG markup (docs/qr-pairing.md). Fixed black-on-white
+/// for scannability regardless of theme; an empty string renders nothing.
+fn pairing_qr_svg(pairing: &str) -> String {
+    use qrcode::render::svg;
+    if pairing.is_empty() {
+        return String::new();
+    }
+    match qrcode::QrCode::new(pairing.as_bytes()) {
+        Ok(code) => code
+            .render::<svg::Color>()
+            .min_dimensions(260, 260)
+            .dark_color(svg::Color("#000000"))
+            .light_color(svg::Color("#FFFFFF"))
+            .build(),
+        Err(_) => String::new(),
+    }
 }
 
 /// Allow / deny / revoke controls for the parked browser request.
@@ -2176,6 +2303,17 @@ fn sync_section(
                                             .text_color(move || theme().muted_foreground),
                                     )
                                     .child(button("Copy pairing", false, true, Rc::clone(&copy)))
+                                    .child(
+                                        view().items_center().child(
+                                            svg(move || {
+                                                ImageSrc::svg_markup(&pairing_qr_svg(
+                                                    &pairing.get(),
+                                                ))
+                                            })
+                                            .test_id("sync-pairing-qr")
+                                            .size(px(260.0)),
+                                        ),
+                                    )
                             }
                         }))
                         .child(
@@ -2820,7 +2958,7 @@ fn hex_decode(s: &str) -> Option<Vec<u8>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{cleanup_export, write_private};
+    use super::{cleanup_export, pairing_qr_svg, parse_pairing, write_private};
 
     fn temp_dir(tag: &str) -> std::path::PathBuf {
         let nanos = std::time::SystemTime::now()
@@ -2857,5 +2995,47 @@ mod tests {
         let mut pending = Some((dir.join("gone.tmp"), 4));
         cleanup_export(&mut pending);
         assert!(pending.is_none());
+    }
+
+    #[test]
+    fn pairing_parse_accepts_three_lines_and_trims() {
+        let raw = " https://x.example \n vid32 \n tok64 \n";
+        assert_eq!(
+            parse_pairing(raw),
+            Some((
+                "https://x.example".to_owned(),
+                "vid32".to_owned(),
+                "tok64".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn pairing_parse_rejects_wrong_shapes() {
+        assert_eq!(parse_pairing(""), None);
+        assert_eq!(parse_pairing("only-one-line"), None);
+        assert_eq!(parse_pairing("a\nb"), None);
+        assert_eq!(parse_pairing("a\nb\nc\nd"), None);
+        assert_eq!(parse_pairing("a\n\nc"), None);
+    }
+
+    #[test]
+    fn pairing_parse_accepts_space_separated_single_line_paste() {
+        assert_eq!(
+            parse_pairing("https://x.example vid32 tok64"),
+            Some((
+                "https://x.example".to_owned(),
+                "vid32".to_owned(),
+                "tok64".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn pairing_qr_renders_svg_and_empty_input_renders_nothing() {
+        let svg = pairing_qr_svg("https://x.example\nvid\ntok");
+        assert!(svg.starts_with("<svg") || svg.contains("<svg"));
+        assert!(svg.contains("path") || svg.contains("rect"));
+        assert_eq!(pairing_qr_svg(""), "");
     }
 }

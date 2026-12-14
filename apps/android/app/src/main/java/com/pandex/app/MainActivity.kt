@@ -35,6 +35,7 @@ class MainActivity : Activity() {
     private var view: NshView? = null
     private var secureWindowManager: SecureWindowManager? = null
     private var export: ExportFile? = null
+    private var scan: ScanPairing? = null
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
@@ -52,8 +53,12 @@ class MainActivity : Activity() {
         // Must run before biometric.handle, which claims every host/ URL.
         val exportFile = ExportFile(this, { url -> v.openUrl(url) }, biometric.token)
         export = exportFile
+        // QR pairing (docs/qr-pairing.md): same token-gated reply channel.
+        val scanPairing = ScanPairing(this, { url -> v.openUrl(url) }, biometric.token)
+        scan = scanPairing
         v.setOpenUrlHandler { url ->
-            autofill.handle(url) || exportFile.handle(url) || biometric.handle(url)
+            autofill.handle(url) || exportFile.handle(url) || scanPairing.handle(url) ||
+                biometric.handle(url)
         }
         v.handleNotificationIntent(intent)
         if (state == null) v.handleUrlSchemeIntent(intent)
@@ -103,6 +108,16 @@ class MainActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         export?.onActivityResult(requestCode, resultCode, data)
+        scan?.onActivityResult(requestCode, resultCode, data)
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        scan?.onRequestPermissionsResult(requestCode, grantResults)
     }
 
     /** Android 12 and older: the app gets the back button first. */
