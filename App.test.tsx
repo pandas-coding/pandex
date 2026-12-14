@@ -299,6 +299,33 @@ test("edit and delete an entry", async () => {
   expect(app.texts()).toContain("Vault");
 });
 
+test("entry password reveal toggle keeps the value and resets on reopen", async () => {
+  const app = await open(".");
+  await createVault(app);
+  await app.press("Add");
+  await app.type("id:entry-title", "GitHub");
+  await app.type("id:entry-password", "s3cret");
+  await app.press("Save");
+
+  // The edit form starts masked with a Show toggle (Proton-style reveal).
+  await app.press("GitHub");
+  expect(app.texts()).toContain("Show");
+  expect(app.texts()).not.toContain("Hide");
+  await app.press("Show");
+  expect(app.texts()).toContain("Hide");
+  expect(app.texts()).not.toContain("Show");
+  expect(app.value("id:entry-password")).toBe("s3cret");
+  await app.press("Hide");
+  expect(app.texts()).toContain("Show");
+  expect(app.value("id:entry-password")).toBe("s3cret");
+
+  // Reopening the form starts masked again.
+  await app.press("Cancel");
+  await app.press("GitHub");
+  expect(app.texts()).toContain("Show");
+  expect(app.texts()).not.toContain("Hide");
+});
+
 // P12: sync settings render from the core snapshot. The HTTP transport runs
 // on a background thread (real network), so these cases assert the
 // deterministic UI states — pairing display, disable, lock wipe, rotation

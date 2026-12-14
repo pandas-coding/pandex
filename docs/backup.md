@@ -135,5 +135,23 @@ P7 默认宽限 0 会立即锁定并清掉导入/导出流。故对话框在途�
   Android ARM64 打包、debug/release 构建、app/autofill lint 均通过。
 - 本轮未在真机执行合并导入；替换及合并仍有自动化回归覆盖。
 
+## 合并导入真机验收（2026-12-14）
+
+程序化夹具（core 生成，两把不同主密码）：本地库含 Local only 与
+Shared entry（旧值）并已启用 sync；备份含同 id 的 Shared entry（较新
+`updated_at`）与 Backup only。荣耀 BVL-AN16 真机走完整 UI 流程
+（Import backup → SAF 选档 → 备份密码 → Merge into this vault），
+随后 `run-as` 拉库逐字段核验：
+
+- 本地独有条目原样保留；备份独有条目成功加入（共 3 条）。
+- 冲突条目取较新值（LWW），`updated_at` 为备份侧时间戳。
+- 合并后用**本地**主密码仍可解锁（当前 VEK/主密码不变）。
+- `sync.json` 合并前后 SHA-256 一致（sync 配置保留）。
+- logcat 无崩溃。
+
+同日补齐条目密码 **Show/Hide 显示开关**（Proton 风格，默认遮蔽，
+表单开/关与锁库复位），本地全绿（Rust 183 项、nsh test 58/58）并
+真机确认显示/隐藏/重开复位正常。
+
 验证纪律沿用：先本地（fmt/clippy -D warnings/test --workspace/nsh test +
 构建链 + 真机）再推送 CI；提交/推送每次征得用户同意。

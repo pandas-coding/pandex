@@ -684,10 +684,12 @@ gradle assembleDebug/assembleRelease/autofill lint ✓ → APK 结构 2/2 ✓。
 - [x] P11 浏览器扩展 + Native Messaging（代码/自动化/构建链/Chrome+Firefox 手测 ✓ 2026-12-06）
 - [x] P12 同步（代码/自动化/构建链/双 Android 端到端手测 ✓ 2026-12-09，M5 达成）
 
-**备份与导出/导入**（[设计与验收记录](backup.md)）：core 与 UI 已合入；
-2026-12-13 Android SAF 修复通过荣耀 BVL-AN16 真机复测：加密导出返回不锁库、
-导入选档可进密码卡、取消后正常退后台仍立即锁。合并导入的真机验收、
-其余文档收尾与 CI 待完成。
+**备份与导出/导入**（[设计与验收记录](backup.md)）：core、UI 与 Android SAF
+全部合入；2026-12-13 SAF 误锁修复通过荣耀 BVL-AN16 真机复测（`f06dbf4`，
+CI [49129000020](https://github.com/pandas-coding/pandex/actions/runs/49129000020)
+三 job 全绿）；2026-12-14 合并导入真机验收通过（夹具逐字段核验：本地条目保留、
+冲突取较新、备份条目加入、当前主密码仍有效、sync 配置保留），并补齐条目密码
+Show/Hide 显示开关（本地全绿 + 真机确认）。剩余：显示开关与文档收尾的提交/推送。
 
 维护事项（可随任意阶段顺带）：release 签名 keystore（P10 前必须）。
 已处理：NSH 0.6.1 → 0.9.0 升级（2026-12-10，评审通过后用户批准实施）。

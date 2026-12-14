@@ -90,6 +90,9 @@ pub fn App() -> impl IntoElement {
     let f_title = signal(String::new());
     let f_username = signal(String::new());
     let f_password = signal(String::new());
+    // Proton-style reveal toggle for the entry password. Always reset on
+    // form open/close and on lock so a password is never left exposed.
+    let f_reveal = signal(false);
     // P10: the login's website (or native app package) — autofill matches on it.
     let f_url = signal(String::new());
     // P8 biometric unlock: the host's report of its platform-key path.
@@ -173,6 +176,7 @@ pub fn App() -> impl IntoElement {
             f_title.set(String::new());
             f_username.set(String::new());
             f_password.set(String::new());
+            f_reveal.set(false);
             f_url.set(String::new());
             sync_url.set(String::new());
             sync_vid.set(String::new());
@@ -744,6 +748,7 @@ pub fn App() -> impl IntoElement {
             f_title.set(String::new());
             f_username.set(String::new());
             f_password.set(String::new());
+            f_reveal.set(false);
             f_url.set(String::new());
             error.set(String::new());
             form_open.set(true);
@@ -761,6 +766,7 @@ pub fn App() -> impl IntoElement {
                     f_title.set(e.title);
                     f_username.set(e.username);
                     f_password.set(e.password);
+                    f_reveal.set(false);
                     f_url.set(e.urls.first().cloned().unwrap_or_default());
                     error.set(String::new());
                     form_open.set(true);
@@ -819,6 +825,7 @@ pub fn App() -> impl IntoElement {
                     f_title.set(String::new());
                     f_username.set(String::new());
                     f_password.set(String::new());
+                    f_reveal.set(false);
                     f_url.set(String::new());
                     error.set(String::new());
                     refresh();
@@ -836,6 +843,7 @@ pub fn App() -> impl IntoElement {
             f_title.set(String::new());
             f_username.set(String::new());
             f_password.set(String::new());
+            f_reveal.set(false);
             f_url.set(String::new());
             error.set(String::new());
         })
@@ -1513,14 +1521,64 @@ pub fn App() -> impl IntoElement {
                                                             Rc::clone(&save_form),
                                                             Rc::clone(&touch),
                                                         ))
-                                                        .child(field(
-                                                            "entry-password",
-                                                            "Password",
-                                                            f_password,
-                                                            true,
-                                                            Rc::clone(&save_form),
-                                                            Rc::clone(&touch),
-                                                        ))
+                                                        .child(
+                                                            view()
+                                                                .flex_row()
+                                                                .items_center()
+                                                                .gap_2()
+                                                                .child(
+                                                                    view().flex_1().child(field(
+                                                                        "entry-password",
+                                                                        "Password",
+                                                                        f_password,
+                                                                        move || !f_reveal.get(),
+                                                                        Rc::clone(&save_form),
+                                                                        Rc::clone(&touch),
+                                                                    )),
+                                                                )
+                                                                .child(
+                                                                    view()
+                                                                        .px_4()
+                                                                        .py_3()
+                                                                        .rounded(px(12.0))
+                                                                        .bg(move || {
+                                                                            theme().secondary
+                                                                        })
+                                                                        .active(|s| {
+                                                                            s.opacity(0.6)
+                                                                        })
+                                                                        .test_id(
+                                                                            "entry-password-toggle",
+                                                                        )
+                                                                        .on_press({
+                                                                            let touch =
+                                                                                Rc::clone(&touch);
+                                                                            move || {
+                                                                                touch();
+                                                                                f_reveal.set(
+                                                                                    !f_reveal.get(),
+                                                                                );
+                                                                            }
+                                                                        })
+                                                                        .child(
+                                                                            text(move || {
+                                                                                if f_reveal.get() {
+                                                                                    "Hide"
+                                                                                } else {
+                                                                                    "Show"
+                                                                                }
+                                                                            })
+                                                                            .text_size(px(14.0))
+                                                                            .font_weight(
+                                                                                FontWeight::SEMIBOLD,
+                                                                            )
+                                                                            .text_color(move || {
+                                                                                theme()
+                                                                                    .secondary_foreground
+                                                                            }),
+                                                                        ),
+                                                                ),
+                                                        )
                                                         .child(field(
                                                             "entry-url",
                                                             "Website or app package",
@@ -2608,7 +2666,7 @@ fn field(
     tid: &'static str,
     placeholder: &'static str,
     value: Signal<String>,
-    masked: bool,
+    masked: impl IntoReactive<bool>,
     submit: Rc<dyn Fn()>,
     touch: Rc<dyn Fn()>,
 ) -> impl IntoElement {

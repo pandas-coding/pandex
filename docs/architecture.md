@@ -35,7 +35,7 @@ core 暴露两层 API：
 - ~~威胁模型、主密码派生、密钥管理、锁定与敏感内存清理策略~~：已于 P5 定稿，
   见 [threat-model.md](threat-model.md)。
 - ~~密码库文件格式、存储方式~~：已于 P6 定稿，见 [threat-model.md](threat-model.md)
-  「库文件格式」；备份与迁移机制仍待定。
+  「库文件格式」；备份与导出/导入已于 2026-12-14 定稿，见 [backup.md](backup.md)。
 - ~~本地优先与同步的范围、冲突解决策略~~：已于 P12 立项定稿（2026-12-07），
   见 [p12-sync.md](p12-sync.md)——整库加密 blob + 客户端条目级 LWW/tombstone、
   能力式 vault_id + 同步令牌、自托管 axum 最小存储 API。
