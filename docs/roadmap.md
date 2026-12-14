@@ -699,7 +699,9 @@ Show/Hide 显示开关（本地全绿 + 真机确认）。显示开关与文档�
 Android 应用内扫码（CameraX + ML Kit，用户决策解除 :app 零 androidx
 约束）；荣耀 BVL-AN16 + 桌面 Linux 双端真机验收通过（扫码三框自动
 填入逐字一致）。顺带修复桌面 `capabilities.windows` 授权缺失与首跑屏
-无滚动两处缺口。待提交/推送。
+无滚动两处缺口。随 `424d47d` 于 2026-12-14 推送，CI
+[49326067328](https://github.com/pandas-coding/pandex/actions/runs/49326067328)
+三 job 全绿，**QR 配对闭环**。
 
 维护事项（可随任意阶段顺带）：release 签名 keystore（P10 前必须）。
 已处理：NSH 0.6.1 → 0.9.0 升级（2026-12-10，评审通过后用户批准实施）。
