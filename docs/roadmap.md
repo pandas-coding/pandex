@@ -689,7 +689,10 @@ gradle assembleDebug/assembleRelease/autofill lint ✓ → APK 结构 2/2 ✓。
 CI [49129000020](https://github.com/pandas-coding/pandex/actions/runs/49129000020)
 三 job 全绿）；2026-12-14 合并导入真机验收通过（夹具逐字段核验：本地条目保留、
 冲突取较新、备份条目加入、当前主密码仍有效、sync 配置保留），并补齐条目密码
-Show/Hide 显示开关（本地全绿 + 真机确认）。剩余：显示开关与文档收尾的提交/推送。
+Show/Hide 显示开关（本地全绿 + 真机确认）。显示开关与文档收尾随 `901736e`
+于 2026-12-14 推送，CI
+[49310371942](https://github.com/pandas-coding/pandex/actions/runs/49310371942)
+三 job 全绿，**备份功能闭环**。
 
 维护事项（可随任意阶段顺带）：release 签名 keystore（P10 前必须）。
 已处理：NSH 0.6.1 → 0.9.0 升级（2026-12-10，评审通过后用户批准实施）。
