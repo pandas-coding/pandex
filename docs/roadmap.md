@@ -703,6 +703,23 @@ Android 应用内扫码（CameraX + ML Kit，用户决策解除 :app 零 android
 [49326067328](https://github.com/pandas-coding/pandex/actions/runs/49326067328)
 三 job 全绿，**QR 配对闭环**。
 
+**Android 预发布版本**（均 prerelease，同一发布证书，签名密钥与流程见
+apps/android/README.md）：
+- alpha.1（2026-11-30，`e8bb857`）；alpha.2（2026-11-30，`5ee0812`，
+  versionCode 2，release 真机冒烟闭环）；alpha.3（2026-12-01，
+  `d694b75`，versionCode 3）。
+- **alpha.4（2026-12-15，`d86c6dc`，versionCode 4）**：
+  [v1.0.0-alpha.4](https://github.com/pandas-coding/pandex/releases/tag/v1.0.0-alpha.4)，
+  产物 `Pandex-1.0.0-alpha.4-arm64-v8a.apk`（30,593,498 B，CameraX/ML Kit
+  增量）+ `.sha256`，远端/本地/发布摘要三方一致（`3314e189…`）。
+  内容：多设备同步（P12）、改主密码、备份导出/导入、QR 配对、
+  Show/Hide、NSH 0.9.0 与各项修复。**补做 alpha.3 欠的真机覆盖升级
+  冒烟**：alpha.3 官方包建库 → alpha.4 同签名覆盖 → 原密码可解、
+  条目保留（荣耀 BVL-AN16，用户确认）。构建链 + 双 lintRelease +
+  apksigner 验签（证书 `95e7be3a…`）全过；CI
+  [49335663679](https://github.com/pandas-coding/pandex/actions/runs/49335663679)
+  三 job 全绿。**alpha.4 发版闭环**。
+
 维护事项（可随任意阶段顺带）：release 签名 keystore（P10 前必须）。
 已处理：NSH 0.6.1 → 0.9.0 升级（2026-12-10，评审通过后用户批准实施）。
 评审结论（对照 0.9.0 源码逐项实测）：Windows open_url 拦截钩子仍缺失、
